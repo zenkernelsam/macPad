@@ -270,6 +270,14 @@ class WiringTests(unittest.TestCase):
             "install_chroot_runtime /var/jb/usr/macOS/Frameworks/"
             "CydiaSubstrate.framework", self.debian)
 
+    def test_loader_slices_use_the_published_package_provider(self):
+        publish = self.debian.index("bash /var/jb/usr/macOS/bin/macws_publish_substrate.sh")
+        source = self.debian.index('substrate_source="$ROOTFS/System/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"')
+        split = self.debian.index('"$LIPO" "$substrate_source" -thin arm64e')
+        self.assertLess(publish, source)
+        self.assertLess(source, split)
+        self.assertNotIn('substrate_source=/var/jb/usr/lib/libsubstrate.dylib', self.debian)
+
     def test_deep_postinst_publishes_and_rechecks_both_slices(self):
         publish_at = self.deep.index("macws_publish_substrate.sh")
         dump_at = self.deep.index('TRUSTCACHE_FILE="/tmp/postinst_trustcache_$$"')

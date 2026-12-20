@@ -28,6 +28,8 @@
 #include <objc/runtime.h>
 
 #include "macws_host_protocol.h"
+#include "macws_game_buttons.h"
+#include "MacWSTouchCursor.h"
 
 typedef uint32_t CGDirectDisplayID;
 typedef uint32_t CGEventType;
@@ -207,6 +209,7 @@ static const char *KindName(MacWSInputKind kind) {
         case MacWSInputKindOpenDocuments: return "open-documents";
         case MacWSInputKindPerformQuit: return "perform-quit";
         case MacWSInputKindRelativePointer: return "relative-pointer";
+        case MacWSInputKindGameButtons: return "game-buttons";
     }
     return "invalid";
 }
@@ -286,6 +289,8 @@ static bool RecordIsValid(const MacWSInputRecord *record) {
         return record->targetPID > 1 && record->sceneID != 0;
     if (record->kind == MacWSInputKindPerformQuit)
         return record->targetPID > 1;
+    if (record->kind == MacWSInputKindGameButtons)
+        return MacWSGameButtonRecordValid(record);
     if (record->kind == MacWSInputKindRelativePointer) {
         return record->targetPID > 1 &&
             MacWSInputWindowIDForScene(record->sceneID) != 0 &&
@@ -798,6 +803,27 @@ static MacWSWindowTarget WindowTargetAtPoint(CGPoint point) {
     MacWSWindowTarget target = WindowServerRoutingTargetAtPoint(point);
     if (target.pid > 1) return target;
     return WindowListFallbackTargetAtPoint(point);
+}
+
+// The proxy PID is only the transport owner. Return a borrowed cursor
+// exclusively when WindowServer currently routes the tap to the system
+// surface itself. Apps underneath a transparent system layer keep the
+// original click behavior. No global queries on hover, drag or scroll.
+static bool CursorReturnForSystemTap(const MacWSInputRecord *tap, CGPoint point,
+                                     CGRect bounds, MacWSInputRecord *motion) {
+    if (!MacWSTapBorrowsCursor(tap)) return false;
+    MacWSWindowTarget target = WindowServerRoutingTargetAtPoint(point);
+    if (target.pid != tap->targetPID || target.windowID <= 0) return false;
+    CGPoint prior;
+    if (!ReadCursorPoint(&prior) || !isfinite(prior.x) || !isfinite(prior.y)) return false;
+    MacWSWindowTarget previous = WindowServerRoutingTargetAtPoint(prior);
+    bool restore = MacWSReturnCursorRecord(tap, target.pid, previous.pid,
+        (prior.x - bounds.origin.x) / bounds.size.width,
+        (prior.y - bounds.origin.y) / bounds.size.height, motion);
+    if (RuntimeDiagnosticsEnabled())
+        fprintf(stderr, "MACWS-INPUT SYSTEM-TAP window=%d restore=%d\n",
+                target.windowID, restore);
+    return restore;
 }
 
 static MacWSWindowTarget VisiblePopupMenuTarget(pid_t preferredPID) {
@@ -1814,7 +1840,8 @@ int main(void) {
         bool systemGestureRecord =
             record.kind == MacWSInputKindSystemGesture;
         bool relativePointerRecord =
-            record.kind == MacWSInputKindRelativePointer;
+            record.kind == MacWSInputKindRelativePointer ||
+            record.kind == MacWSInputKindGameButtons;
         bool gestureRecord = scrollRecord || magnifyRecord || rotateRecord;
         bool nativeKeyboardProxyRecord = IsNativeKeyboardProxyRecord(&record);
         if (nativeKeyboardProxyRecord) {
@@ -1880,9 +1907,16 @@ int main(void) {
                 }
             }
             int proxyError = 0;
+            MacWSInputRecord motion;
+            bool restore = !endpointRouted &&
+                CursorReturnForSystemTap(&record, point, bounds, &motion);
             bool proxySent = !endpointRouted && SendToVNCPointerProxy(
                 socketFD, &record, &proxyError);
             if (proxySent) {
+                // The same ordered socket processes this after the proxy's
+                // atomic up. No delay, timer, or second button transaction.
+                if (restore && !SendToVNCPointerProxy(socketFD, &motion, &proxyError))
+                    fprintf(stderr, "MACWS-INPUT cursor return failed errno=%d\n", proxyError);
                 sequence++;
                 if (RuntimeDiagnosticsEnabled() &&
                     record.kind != MacWSInputKindTouchMove &&
@@ -2392,19 +2426,21 @@ int main(void) {
             continue;
         }
         if (relativePointerRecord) {
-            // Relative camera motion has no meaningful global-cursor
+            // Exact game input has no meaningful global-cursor
             // fallback. It is accepted only with an exact PID/window and is
             // consumed by that process's AppInput endpoint; interpreting an
             // eventType=0 record as a Quartz mouse event would manufacture an
             // absolute move at the locked anchor.
             sequence++;
             if (GamePointerDiagnosticsEnabled() &&
-                (sequence <= 4 || (sequence % 240) == 0)) {
+                (record.kind == MacWSInputKindGameButtons ||
+                 sequence <= 4 || (sequence % 240) == 0)) {
                 fprintf(stderr,
                     "MACWS-INPUT RELATIVE seq=%llu target=%d window=%d "
-                    "delta=(%.0f,%.0f) sent=%s errno=%d\n",
+                    "kind=%s buttons=%u delta=(%.0f,%.0f) sent=%s errno=%d\n",
                     (unsigned long long)sequence, eventTarget.pid,
-                    eventTarget.windowID, record.pressure, record.altitude,
+                    eventTarget.windowID, KindName((MacWSInputKind)record.kind),
+                    record.buttons, record.pressure, record.altitude,
                     appBridgeSent ? "YES" : "NO", appBridgeError);
                 fflush(stderr);
             }

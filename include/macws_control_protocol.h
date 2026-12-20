@@ -22,6 +22,11 @@
 #define MACWS_CONTROL_KEY_OP "op"
 #define MACWS_CONTROL_KEY_APP_ID "app_id"
 #define MACWS_CONTROL_KEY_APP_PATH "app_path"
+#define MACWS_CONTROL_KEY_WORKSPACE_PANEL "workspace_panel"
+#define MACWS_CONTROL_KEY_CS2_AVAILABLE "cs2_available"
+#define MACWS_CONTROL_KEY_CS2_ONLINE_AVAILABLE "cs2_online_available"
+#define MACWS_CONTROL_APP_CS2 "cs2"
+#define MACWS_CONTROL_APP_CS2_ONLINE "cs2-online"
 #define MACWS_CONTROL_KEY_EXPERIMENTAL "experimental"
 #define MACWS_CONTROL_KEY_DNS_NODE "dns_node"
 #define MACWS_CONTROL_KEY_DNS_SERVICE "dns_service"
@@ -42,6 +47,9 @@
 #define MACWS_CONTROL_KEY_PROVIDER_SOURCE_PATH "provider_source_path"
 #define MACWS_CONTROL_KEY_PROVIDER_DESTINATION_PATH "provider_destination_path"
 #define MACWS_CONTROL_KEY_WEB_URL "web_url"
+#define MACWS_CONTROL_KEY_CHECK_MODE "check_mode"
+// Optional boolean. Only callers that request it can receive an image row.
+#define MACWS_CONTROL_KEY_CHECK_IMAGE "check_image"
 
 #define MACWS_CONTROL_OP_STATUS "status"
 #define MACWS_CONTROL_OP_START "start"
@@ -49,6 +57,7 @@
 #define MACWS_CONTROL_OP_REPAIR "repair"
 #define MACWS_CONTROL_OP_REPAIR_DESKTOP "repair-desktop"
 #define MACWS_CONTROL_OP_RECOVER "recover"
+#define MACWS_CONTROL_OP_RECOVER_HOST_GPU "recover-host-gpu"
 #define MACWS_CONTROL_OP_LAUNCH_APP "launch-app"
 #define MACWS_CONTROL_OP_LAUNCH_PATH "launch-path"
 #define MACWS_CONTROL_OP_CAPTURE "capture"
@@ -59,6 +68,8 @@
 #define MACWS_CONTROL_OP_OPEN_DOCUMENTS "open-documents"
 #define MACWS_CONTROL_OP_STAGE_PROVIDER_FILE "stage-provider-file"
 #define MACWS_CONTROL_OP_OPEN_WEB_URL "open-web-url"
+// Optional, Host-initiated native diagnostics. "local" or "network" only.
+#define MACWS_CONTROL_OP_CHECK_SESSION "check-session"
 
 #define MACWS_VSCODE_URL_SOCKET_PATH "/private/tmp/macws_vscode_url.sock"
 #define MACWS_VSCODE_URL_MAX_BYTES 8192u

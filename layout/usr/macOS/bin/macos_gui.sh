@@ -158,6 +158,8 @@ WATCHDOG_LABEL=com.macwsguide.watchdog
 VSCODE_PLIST="$GUI_LAUNCHD_DIR/com.macwsguide.vscode.plist"
 GEEKBENCH_PLIST="$GUI_LAUNCHD_DIR/com.macwsguide.geekbench.plist"
 VSCODE_LABEL=UIKitApplication:com.macwsguide.vscode
+CS2_OFFLINE_LABEL=UIKitApplication:com.macwsguide.cs2-offline
+CS2_ONLINE_LABEL=UIKitApplication:com.macwsguide.cs2-online
 STEAM_PLIST="$GUI_LAUNCHD_DIR/com.macwsguide.steam.runtime.plist"
 STEAM_LABEL=UIKitApplication:com.macwsguide.steam
 # Upgrade-only label used by packages predating Steam's application-class
@@ -809,6 +811,8 @@ stop_ws_dependents() {
     launchctl remove "$VSCODE_LABEL" 2>/dev/null
     launchctl unload "$GEEKBENCH_PLIST" 2>/dev/null
     launchctl remove "UIKitApplication:com.macwsguide.geekbench" 2>/dev/null
+    launchctl remove "$CS2_OFFLINE_LABEL" 2>/dev/null
+    launchctl remove "$CS2_ONLINE_LABEL" 2>/dev/null
     launchctl unload "$STEAM_PLIST" 2>/dev/null
     launchctl remove "$STEAM_LABEL" 2>/dev/null
     launchctl remove "$STEAM_LEGACY_LABEL" 2>/dev/null
@@ -870,6 +874,8 @@ stop_ws_dependents() {
     launchctl asuser 501 launchctl remove "$VSCODE_LABEL" 2>/dev/null
     launchctl asuser 501 launchctl unload "$GEEKBENCH_PLIST" 2>/dev/null
     launchctl asuser 501 launchctl remove "UIKitApplication:com.macwsguide.geekbench" 2>/dev/null
+    launchctl asuser 501 launchctl remove "$CS2_OFFLINE_LABEL" 2>/dev/null
+    launchctl asuser 501 launchctl remove "$CS2_ONLINE_LABEL" 2>/dev/null
     launchctl asuser 501 launchctl unload "$STEAM_PLIST" 2>/dev/null
     launchctl asuser 501 launchctl remove "$STEAM_LABEL" 2>/dev/null
     launchctl asuser 501 launchctl remove "$STEAM_LEGACY_LABEL" 2>/dev/null
@@ -2333,6 +2339,18 @@ ensure_locationd_dirhelper_tree() {
         "$location_root/C" "$location_root/T" || return 1
 }
 
+# A restored snapshot can change a shader independently of the executables.
+# Use the same boot-scoped input and output checks for startup and repair.
+ensure_desktop_metal_routes() {
+    if [ ! -f "$METAL2METAL_COMPAT_PROVISIONER" ] ||
+       ! bash "$METAL2METAL_COMPAT_PROVISIONER" \
+            > "$LOGDIR/quartzcore-compat.log" 2>&1; then
+        log "ERROR: native Metal runtime verification failed."
+        tail -n 20 "$LOGDIR/quartzcore-compat.log" 2>/dev/null || true
+        return 1
+    fi
+}
+
 # Self-heal both post-reboot failure classes before starting WindowServer.
 # One postinst pass restores the base chroot plus every persistent executable
 # signature in VS Code's nested frameworks; both witnesses must pass afterward.
@@ -2360,17 +2378,7 @@ ensure_chroot_works() {
         tail -n 10 "$LOGDIR/mountdevfs.log" 2>/dev/null || true
         return 1
     fi
-    # A restored/rootfs snapshot can regress only the data-only shader artifact
-    # while every executable trust sentinel remains valid. Hash-check the
-    # focused provisioner on every cold start; its matching path is one 1-MiB
-    # read and performs no compiler or signing work.
-    if [ ! -f "$METAL2METAL_COMPAT_PROVISIONER" ] ||
-       ! bash "$METAL2METAL_COMPAT_PROVISIONER" \
-            > "$LOGDIR/quartzcore-compat.log" 2>&1; then
-        log "ERROR: exact QuartzCore native-AGX compatibility library is unavailable."
-        tail -n 20 "$LOGDIR/quartzcore-compat.log" 2>/dev/null || true
-        return 1
-    fi
+    ensure_desktop_metal_routes || return 1
     chroot_works && chroot_ok=1
     vscode_bundle_trusted && vscode_ok=1
     macos_cfprefsd_trusted && cfprefs_ok=1
@@ -3921,6 +3929,11 @@ production_preflight() {
 
 cleanup_macos() {
     log "Cleaning up previous macOS GUI services..."
+    # Stop only the opt-in guest account jobs before tearing down the workspace.
+    if [ -f /var/jb/usr/macOS/libexec/appleid-signin/manifest.json ]; then
+        /var/jb/usr/bin/python3 -I /var/jb/usr/macOS/bin/macws_private_account15.py stop >/dev/null ||
+            log "Private Apple Account service cleanup needs attention"
+    fi
     stop_watchdogs
     CLEANUP_TERM_PIDS=""
 
@@ -4391,6 +4404,64 @@ wait_for_desktop_job_pid() {
     return 1
 }
 
+# In-place repair must never retire an active file service. Use exact
+# labels, never process-name matches. Preserve a loaded but dormant job.
+ensure_desktop_file_job() {
+    local plist="$1" label="$2" pid="$3"
+    case "$pid" in
+        absent) [ -f "$plist" ] && launchctl load "$plist" || return 1 ;;
+        -)
+            # Another client may have activated this on-demand job since
+            # the snapshot. Never request a start over a new owner.
+            [ "$(launchd_job_pid "$label")" = "-" ] || return 1
+            launchctl start "$label" || return 1
+            ;;
+        *)
+            [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null || return 1
+            DESKTOP_JOB_PID="$pid"
+            return 0
+            ;;
+    esac
+    wait_for_desktop_job_pid "$label" && [ "$DESKTOP_JOB_PID" -gt 1 ]
+}
+
+repair_sharedfilelistd() {
+    local server="$1" DESKTOP_JOB_PID="" disk_pid="" list_pid="" jobs=""
+    # Validate both jobs in one successful inventory before changing either.
+    # Failure to query an individual label cannot establish absence.
+    jobs=$(set -o pipefail
+        launchctl list | awk -F '\t' -v ws="$WINDOWSERVER_LABEL" -v owner="$server" \
+            -v disk="$MACOS_DISKARBITRATIOND_LABEL" -v list="$SHAREDFILELISTD_LABEL" '
+            NR == 1 { if ($0 != "PID\tStatus\tLabel") exit 1; next }
+            NF != 3 || $2 == "" || $3 == "" ||
+                ($1 != "-" && $1 !~ /^[1-9][0-9]*$/) { exit 1 }
+            $3 == ws || $3 == disk || $3 == list {
+                if ($3 in pid || ($1 != "-" && ($1 == 1 || used[$1]++))) exit 1
+                pid[$3] = $1
+            }
+            END {
+                if (pid[ws] != owner) exit 1
+                print (disk in pid ? pid[disk] : "absent"), (list in pid ? pid[list] : "absent")
+            }
+        ') || {
+        log "ERROR: could not confirm desktop file service state."
+        return 1
+    }
+    ensure_desktop_file_job "$MACOS_DISKARBITRATIOND_PLIST" \
+        "$MACOS_DISKARBITRATIOND_LABEL" "${jobs%% *}" || return 1
+    disk_pid="$DESKTOP_JOB_PID"
+    ensure_desktop_file_job "$SHAREDFILELISTD_PLIST" \
+        "$SHAREDFILELISTD_LABEL" "${jobs#* }" || return 1
+    list_pid="$DESKTOP_JOB_PID"
+    [ "$disk_pid" != "$list_pid" ] && [ "$disk_pid" != "$server" ] &&
+        [ "$list_pid" != "$server" ] || return 1
+    probe_sharedfilelistd || return 1
+    [ "$(launchd_job_pid "$MACOS_DISKARBITRATIOND_LABEL")" = "$disk_pid" ] &&
+        [ "$(launchd_job_pid "$SHAREDFILELISTD_LABEL")" = "$list_pid" ] &&
+        [ "$(ws_pid)" = "$server" ] &&
+        kill -0 "$disk_pid" 2>/dev/null && kill -0 "$list_pid" 2>/dev/null
+}
+
 wait_for_desktop_input_route() {
     local waited=0 dock_pid="" endpoint=""
     while [ "$waited" -lt 100 ]; do
@@ -4561,6 +4632,36 @@ wait_for_fresh_final_composite() {
     return 1
 }
 
+# Explicit repair only. Run the consumer as the desktop user, bound its
+# lifetime even when IconServices blocks, and never escalate a probe error
+# (including status 2 for missing Metal) into a display-session rebuild.
+probe_desktop_graphics() {
+    local status=0
+    if [ -e "$ROOTFS/private/tmp/macws_workspace_sleeping" ] ||
+       ! thermal_snapshot || [ "$THERMAL_STATE" != nominal ]; then
+        log "Desktop graphics check requires an awake workspace and nominal temperature."
+        return 1
+    fi
+    env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/mobile USER=mobile LOGNAME=mobile \
+        TMPDIR=/var/folders/zz/macws_uid501/T/ MACWS_APP_MOUNT_COMPAT=1 \
+        MACWS_SYNTHETIC_MOBILE_USER=1 /var/jb/usr/bin/timeout -k 2 15 \
+        "$CHROOTEXEC" 501 501 "$ROOTFS" "$WORKSPACECTL_BIN" "$@" || status=$?
+    if [ "$status" -ne 0 ]; then
+        log "ERROR: desktop graphics check $1 failed (status=$status)."
+        return 1
+    fi
+}
+
+verify_desktop_file_icon() {
+    local before="" after=""
+    before=$(launchd_job_pid "$ICONSERVICESAGENT_LABEL") || return 1
+    case "$before" in ''|0|1|*[!0-9]*) return 1 ;; esac
+    probe_desktop_graphics verify-file-icon || return 1
+    after=$(launchd_job_pid "$ICONSERVICESAGENT_LABEL") || return 1
+    [ "$before" = "$after" ] && kill -0 "$after" 2>/dev/null || return 1
+    log "macOS document icon rendered with a live IconServices agent (pid=$after)."
+}
+
 repair_desktop() {
     local original_ws="" final_ws=""
     local composite_marker="$LOGDIR/macws-desktop-repair-composite.$$"
@@ -4625,6 +4726,16 @@ repair_desktop() {
     ensure_desktop_job "$LSD_PLIST" "$LSD_LABEL" \
         "macOS LaunchServices session service" || return 1
     verify_launchservices_database_for_desktop_repair || return 1
+    # A failed snapshot must stop here, before replacing any desktop agents.
+    # Only a final-composite failure below may request a session rebuild (2).
+    repair_sharedfilelistd "$original_ws" || {
+        log "ERROR: SharedFileList repair failed. Existing services were preserved."
+        return 1
+    }
+    # A registered launch job can be in a crash loop. Check the upstream
+    # image processor before retiring any desktop agents.
+    ensure_desktop_metal_routes || return 1
+    probe_desktop_graphics verify-image-filter 16 || return 1
     ensure_desktop_job "$PBOARD_PLIST" "$PBOARD_LABEL" \
         "macOS pasteboard service" || return 1
     publish_desktop_operation_services || return 1
@@ -4712,6 +4823,10 @@ repair_desktop() {
             log "ERROR: IconServices/Quick Look/named-data did not survive its readiness window."
             return 1
         }
+    verify_desktop_file_icon || {
+        log "ERROR: document icon pixels or IconServices generation could not be confirmed."
+        return 1
+    }
     log "TIMING desktop-repair detail=iconservices-nameddata-survival seconds=$((SECONDS - icon_stage_started))"
     log "TIMING desktop-repair stage=icons-nameddata seconds=$((SECONDS - stage_started)) total=$((SECONDS - repair_started))"
     stage_started=$SECONDS

@@ -76,7 +76,10 @@ typedef bool BOOL;
 #define MACWS_AGX_SEGMENT_LIST_MAX_RECORDS 1024u
 static _Atomic unsigned g_macws_multisegment_log_batches;
 static bool macws_stray_agx_compat_enabled(void) { return false; }
-static bool macws_agx_opcode_zero_compat_enabled(void) { return false; }
+static bool opcode_zero_allowed;
+static bool cs2_topologies_allowed;
+static bool macws_agx_opcode_zero_compat_enabled(void) { return opcode_zero_allowed; }
+static bool macws_cs2_trailerless_compute_enabled(void) { return cs2_topologies_allowed; }
 static bool macws_runtime_diagnostics_enabled(void) { return false; }
 static bool macws_kcmd_stray_subtype3_diag_enabled(void) { return false; }
 static bool macws_kcmd_field_4d0_diag_enabled(void) { return false; }
@@ -86,7 +89,10 @@ static bool macws_submit_bytes_are_zero(const unsigned char *p, size_t n) {
 static void macws_subtype1_semantic_field_diagnostic(unsigned a, unsigned b, unsigned char *p) {}
 ''' + source[begin:end] + '''
 unsigned translate(unsigned char *commands, size_t *length,
-                   unsigned char *list, size_t *list_length) {
+                   unsigned char *list, size_t *list_length,
+                   bool allow_opcode_zero, bool allow_cs2_topologies) {
+    opcode_zero_allowed = allow_opcode_zero;
+    cs2_topologies_allowed = allow_cs2_topologies;
     return macws_translate_agx_segment_list_records(0, commands, length, list, list_length);
 }
 '''
@@ -96,18 +102,20 @@ unsigned translate(unsigned char *commands, size_t *length,
                        input=unit.encode(), check=True)
         cls.lib = ctypes.CDLL(str(library))
         cls.lib.translate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
-                                      ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+                                      ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                      ctypes.c_bool, ctypes.c_bool]
         cls.lib.translate.restype = ctypes.c_uint
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def translate(self, command, segment):
+    def translate(self, command, segment, allow_opcode_zero=False, allow_cs2_topologies=False):
         a = ctypes.create_string_buffer(bytes(command))
         b = ctypes.create_string_buffer(bytes(segment))
         size, list_size = ctypes.c_size_t(len(command)), ctypes.c_size_t(len(segment))
-        count = self.lib.translate(a, ctypes.byref(size), b, ctypes.byref(list_size))
+        count = self.lib.translate(a, ctypes.byref(size), b, ctypes.byref(list_size),
+                                   allow_opcode_zero, allow_cs2_topologies)
         return count, a.raw[:size.value], b.raw[:list_size.value]
 
     def test_single_and_batched_ranges(self):
@@ -132,11 +140,79 @@ unsigned translate(unsigned char *commands, size_t *length,
             value[offset] ^= 1
             self.assertEqual(self.translate(value, segments()), (0, value, segments()), hex(offset))
 
+    def test_opt_in_for_observed_trailerless_opcode_zero(self):
+        segment = segments()
+        struct.pack_into('<I', segment, 0x1c, 0x1e0)
+        for resources, topology in ((5, 1), (9, 7), (0, 0)):
+            with self.subTest(resources=resources, topology=topology):
+                command = record()
+                for offset, value in ((8, 0), (0x120, resources), (0x128, topology)):
+                    struct.pack_into('<I', command, offset, value)
+                self.assertEqual(self.translate(command, segments(), False, True),
+                                 (0, command, segments()))
+                expected = command[:0x1d0] + command[0x1e0:]
+                for offset, value in ((4, 0x1e0), (0x28, 0x1d8), (0x2c, 0x1a8)):
+                    struct.pack_into('<I', expected, offset, value)
+                self.assertEqual(self.translate(command, segments(), True, True),
+                                 (1, expected, segment))
+                without_cs2 = (1, expected, segment) if resources == 5 else (0, command, segments())
+                self.assertEqual(self.translate(command, segments(), True), without_cs2)
+                for offset in (8, 0x120, 0x128, 0x1d0):
+                    invalid = command.copy()
+                    invalid[offset] ^= 1
+                    self.assertEqual(self.translate(invalid, segments(), True, True),
+                                     (0, invalid, segments()), hex(offset))
+
     def test_invalid_resource_group_unchanged(self):
         for offset in (0x28, 0x2c, 0x6e, 0xae):
             value = segments()
             value[offset] ^= 1
             self.assertEqual(self.translate(record(), value), (0, record(), value), hex(offset))
+
+    def test_fragmented_entries_with_65_resource_groups(self):
+        leading = struct.pack('<IIIIII', 6, 0x18, 3, 5, 1389, 0)
+        trailing = struct.pack('<IIIIII', 5, 0x18, 16, 0, 2075, 0)
+        command = leading + record() * 2 + trailing
+        entry_size = 0x20 + 65 * 0x40
+        vendor_size = 0x10 + 2 * entry_size
+        vendor_offset = 0x18
+        first_entry = vendor_offset + 0x10
+        trailing_offset = vendor_offset + vendor_size
+        segment = bytearray(trailing_offset + 0x18)
+        struct.pack_into('<QIIII', segment, 0, 100, 1, 0x40000001, 0, 0x18)
+        struct.pack_into('<QII', segment, vendor_offset, 100, 2, vendor_size)
+        for index, resources in enumerate((385, 386)):
+            entry = first_entry + index * entry_size
+            start = len(leading) + index * len(record())
+            struct.pack_into('<QIIIIII', segment, entry, 101 + index,
+                             start, start + len(record()), 0, 0, resources, 65)
+            for group in range(65):
+                valid = min(6, resources - 6 * group)
+                struct.pack_into('<H', segment, entry + 0x20 + group * 0x40 + 0x3e, valid)
+        struct.pack_into('<QIIII', segment, trailing_offset, 100, 1, 0xc0000001,
+                         len(command) - 0x18, len(command))
+
+        fixed, output, output_list = self.translate(command, segment)
+        self.assertEqual(fixed, 2)
+        self.assertEqual(output[:0x18], leading)
+        self.assertEqual(output[-0x18:], trailing)
+        self.assertEqual(len(output), len(command) - 0x20)
+        expected = segment.copy()
+        for index in range(2):
+            start = len(leading) + index * 0x1e0
+            struct.pack_into('<II', expected, first_entry + index * entry_size + 8,
+                             start, start + 0x1e0)
+        struct.pack_into('<II', expected, trailing_offset + 0x10,
+                         len(output) - 0x18, len(output))
+        self.assertEqual(output_list, expected)
+        self.assertEqual(self.translate(output, output_list), (0, output, output_list))
+        self.assertEqual(self.translate(command, segment[:-1]), (0, command, segment[:-1]))
+        bad_count = segment.copy()
+        struct.pack_into('<I', bad_count, first_entry + 0x1c, 0xffffffff)
+        self.assertEqual(self.translate(command, bad_count), (0, command, bad_count))
+        bad_total = segment.copy()
+        struct.pack_into('<I', bad_total, first_entry + 0x18, 386)
+        self.assertEqual(self.translate(command, bad_total), (0, command, bad_total))
 
     def test_single_mode2_resource_trailer(self):
         command = resource_record()

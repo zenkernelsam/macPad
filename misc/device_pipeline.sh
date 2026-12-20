@@ -19,6 +19,7 @@ COMPONENT=sync
 DO_SYNC=1
 RESTART_WORKSPACE=0
 REPAIR_DESKTOP=0
+REQUIRE_DMG=0
 
 usage() {
     cat <<'EOF'
@@ -26,8 +27,11 @@ Usage: bash misc/device_pipeline.sh [options]
 
   --sync-only                  Sync source and prove no content drift (default)
   --verify-only                Do not copy; fail if local/device source differs
-  --component NAME             runtime | display | input | workspace | host | hostd | compiler | libmachook | metal | full
+  --component NAME             runtime | display | input | input-only | workspace | catalog | host | hostd | hostd-only | apps | app-tools | shaders | compiler | libmachook | hooks-only | metal | full
+  input-only, catalog, hostd-only, apps, app-tools, shaders and hooks-only verify just the artifacts they install.
+  Use input or workspace for the additional runtime script comparison.
   --no-sync                    Build current device tree without synchronizing
+  --require-dmg                Require Dmg, HFS and APFS on apps, app-tools, runtime or full
   --restart-workspace          Rebuild the live GUI session after deployment and verify it
   --repair-desktop             Run the in-place desktop repair after deployment
   --device USER@HOST           Override mobile@192.168.1.6
@@ -37,6 +41,10 @@ Usage: bash misc/device_pipeline.sh [options]
 Set MACWS_SUDO_PASSWORD for non-interactive deployment. If it is unset, the
 script asks sudo once through an interactive SSH session without storing it.
 Source sync is an overlay and deliberately never deletes device-only files.
+DMG support uses APP_ARCHIVE_READER (a complete local build directory), then
+tmp/macws-archive-reader, otherwise the installed reader or system 7z.
+To build offline instead, set MACWS_7ZIP_SOURCE to the pinned local tarball.
+The pipeline never downloads 7-Zip. ZIP and PKG do not require this reader.
 EOF
 }
 
@@ -50,6 +58,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --no-sync) DO_SYNC=0 ;;
+        --require-dmg) REQUIRE_DMG=1 ;;
         --restart-workspace) RESTART_WORKSPACE=1 ;;
         --repair-desktop) REPAIR_DESKTOP=1 ;;
         --device)
@@ -69,7 +78,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$COMPONENT" in
-    sync|verify|runtime|display|input|workspace|host|hostd|compiler|libmachook|metal|full) ;;
+    sync|verify|runtime|display|input|input-only|workspace|catalog|host|hostd|hostd-only|apps|app-tools|shaders|compiler|libmachook|hooks-only|metal|full) ;;
     *) echo "Unsupported component: $COMPONENT" >&2; exit 2 ;;
 esac
 
@@ -77,6 +86,9 @@ SSH_ARGS=(-p "$DEVICE_PORT" -o ConnectTimeout=8)
 RSYNC_SHELL="ssh -p $DEVICE_PORT -o ConnectTimeout=8"
 RSYNC_EXCLUDES=(
     --exclude=.git/
+    --exclude=/tmp/
+    --exclude=/macws-preview-*
+    --exclude=/.ldid.entitlements.plist
     --exclude=.theos/
     --exclude='*/.theos/'
     --exclude=packages/
@@ -153,9 +165,15 @@ sync_source() {
         "${RSYNC_EXCLUDES[@]}" "$PROJECT_DIR/" "$DEVICE:$REMOTE_PROJECT/"
     verify_source_sync
 
-    local head dirty
-    head=$(git -C "$PROJECT_DIR" rev-parse HEAD 2>/dev/null || printf unknown)
-    dirty=$(git -C "$PROJECT_DIR" status --porcelain=v1 2>/dev/null | wc -l | tr -d ' ')
+    # An archive can sit inside an unrelated checkout. Only use the
+    # project's own .git directory or worktree file, never walk upwards.
+    local head=unknown dirty=unknown
+    if [ -e "$PROJECT_DIR/.git" ]; then
+        local repo=(git -C "$PROJECT_DIR" --git-dir=.git --work-tree=.)
+        # A new checkout can lack a commit. Its index must still be readable.
+        head=$("${repo[@]}" rev-parse --verify --quiet HEAD) || head=unknown
+        dirty=$("${repo[@]}" status --porcelain=v1 | wc -l | tr -d ' ')
+    fi
     device_ssh "printf '%s\\n' 'schema=1' 'local_head=$head' 'dirty_paths=$dirty' > '$REMOTE_PROJECT/.macws-source-sync'"
     echo "==> Source identity recorded: head=$head dirty_paths=$dirty"
 }
@@ -285,7 +303,9 @@ THEOS="\$THEOS" THEOS_PROJECT_DIR="\$PROJECT" THEOS_BUILD_DIR="\$PROJECT" \
     THEOS_PACKAGE_SCHEME=rootless GO_EASY_ON_ME=1
 BUILT=.theos/obj/macosx/macwsworkspacectl
 [ -n "\$BUILT" ] && [ -x "\$BUILT" ]
-grep -Fqa 'register-settings-extensions' "\$BUILT"
+for operation in register-settings-extensions verify-image-filter verify-file-icon; do
+    grep -Fqa "\$operation" "\$BUILT"
+done
 sudo install -o root -g wheel -m 0755 "\$BUILT" \
     /var/jb/usr/macOS/bin/macwsworkspacectl
 sudo install -o root -g wheel -m 0755 "\$BUILT" \
@@ -337,8 +357,10 @@ done
 grep -Fqa 'repair-desktop' "\$BUILT"
 grep -Fqa 'performance-visible-target route=final-composite-catalog' "\$BUILT"
 grep -Fqa 'host_unique_frames_presented' "\$BUILT"
-sudo install -o root -g wheel -m 0755 "\$BUILT" \
-    /var/jb/Applications/MacWSHost.app/MacWSHost
+HOST=/var/jb/Applications/MacWSHost.app/MacWSHost
+sudo install -o root -g wheel -m 0755 "\$BUILT" "\$HOST.new"
+sudo mv -f "\$HOST.new" "\$HOST"
+cmp -s "\$BUILT" "\$HOST"
 hash=\$(ldid -arch arm64 -h /var/jb/Applications/MacWSHost.app/MacWSHost \
     2>/dev/null | grep CDHash= | cut -c8-)
 [ -n "\$hash" ] && sudo /var/jb/usr/bin/jbctl trustcache add "\$hash" >/dev/null
@@ -477,12 +499,16 @@ PROBE=.theos/obj/arm64/macws_control_probe
 [ -n "\$PROBE" ] && [ -x "\$PROBE" ]
 grep -Fqa 'metal-retarget source=' "\$PROBE"
 grep -Fqa 'steam-sem-timed-wait protocol=' "\$PROBE"
-sudo install -o root -g wheel -m 0644 \
-    "\$PROJECT/misc/repack_metallib_macabi.py" \
-    /var/jb/usr/macOS/bin/repack_metallib_macabi.py
+if [ '$COMPONENT' != apps ] && [ '$COMPONENT' != hostd-only ]; then
 sudo install -o root -g wheel -m 0644 \
     "\$PROJECT/misc/install_stray_exact_metallib.py" \
     /var/jb/usr/macOS/bin/install_stray_exact_metallib.py
+sudo install -o root -g wheel -m 0644 \
+    "\$PROJECT/layout/usr/macOS/bin/macws_cs2_video_profile.py" \
+    /var/jb/usr/macOS/bin/macws_cs2_video_profile.py
+cmp -s "\$PROJECT/layout/usr/macOS/bin/macws_cs2_video_profile.py" \
+    /var/jb/usr/macOS/bin/macws_cs2_video_profile.py
+fi
 sudo launchctl unload \
     /var/jb/Library/LaunchDaemons/com.macwsguide.hostd.plist \
     2>/dev/null || true
@@ -503,14 +529,117 @@ sleep 1
 cmp -s "\$BUILT" /var/jb/usr/macOS/bin/macwshostd
 grep -Fqa 'retarget-metal-library' /var/jb/usr/macOS/bin/macwshostd
 grep -Fqa 'auto-lower-known-air' /var/jb/usr/macOS/bin/macwshostd
-tail -n 20 /var/mobile/Library/Logs/MacWSHostd.log | \
-    grep -F 'protocol=9' | tail -1
+version=\$(awk '/^#define MACWS_CONTROL_VERSION /{print \$3}' include/macws_control_protocol.h | tr -d u)
+[ -n "\$version" ]
+/var/jb/usr/macOS/bin/macws_control_probe status | grep -F "protocol=\$version "
 /var/jb/usr/macOS/bin/macws_control_probe steam-sem-timed-wait-selftest | \
     grep -F 'valid=yes'
 REMOTE
 }
 
+sync_app_reader() {
+    local reader="${APP_ARCHIVE_READER:-$PROJECT_DIR/tmp/macws-archive-reader}"
+    local check="$SCRIPT_DIR/macws_archive_reader.py" expected actual flags=
+    APP_READER_PATH=
+    if [ -n "${MACWS_7ZIP_SOURCE:-}" ]; then
+        if [ -n "${APP_ARCHIVE_READER:-}" ] || [ ! -f "$MACWS_7ZIP_SOURCE" ]; then
+            echo 'Specify either a complete APP_ARCHIVE_READER or an existing MACWS_7ZIP_SOURCE tarball.' >&2
+            return 1
+        fi
+        bash "$SCRIPT_DIR/build_app_archive_reader.sh" --source "$MACWS_7ZIP_SOURCE"
+    fi
+    if [ -z "${APP_ARCHIVE_READER:-}" ] && [ ! -e "$reader" ]; then
+        if [ "$REQUIRE_DMG" = 1 ]; then flags=--required; fi
+        if [ "$COMPONENT" = full ]; then flags="$flags --full"; fi
+        # Do not reuse a stale .app-reader from an earlier source overlay.
+        APP_READER_PATH=$(device_ssh "/var/jb/usr/bin/python3 -IB '$REMOTE_PROJECT/misc/macws_archive_reader.py' probe $flags")
+        case "$APP_READER_PATH" in
+            ""|/var/jb/usr/macOS) return 0 ;;
+            *) echo 'Unexpected remote archive reader path' >&2; return 1 ;;
+        esac
+    fi
+    reader=$(cd "$reader" && pwd -P)
+    expected=$(python3 -IB "$check" manifest "$reader")
+    APP_READER_PATH="$REMOTE_PROJECT/.app-reader"
+    python3 -IB "$check" files | rsync -rpc --files-from=- -e "$RSYNC_SHELL" \
+        "$reader/" "$DEVICE:$APP_READER_PATH/"
+    actual=$(device_ssh "/var/jb/usr/bin/python3 -IB '$REMOTE_PROJECT/misc/macws_archive_reader.py' manifest '$APP_READER_PATH'")
+    if [ "$actual" != "$expected" ]; then
+        echo 'DMG reader payload differs after transfer' >&2
+        return 1
+    fi
+}
+
+deploy_app_installer() {
+    if [ -n "$APP_READER_PATH" ]; then
+        # An overlay never removes files. Only deploy what was supplied locally.
+        run_privileged_device_script <<REMOTE
+set -euo pipefail
+cd '$APP_READER_PATH'
+dest=/var/jb/usr/macOS
+test -s share/7zip/License.txt
+test -s share/7zip/copying.txt
+test -s share/7zip/7zip-26.06.tar.gz
+sudo install -d -o root -g wheel -m 0755 "\$dest/share/7zip"
+sudo install -o root -g wheel -m 0644 share/7zip/{7zip-26.06.tar.gz,License.txt,copying.txt,unRarLicense.txt,README.txt,build_app_archive_reader.sh} "\$dest/share/7zip/"
+sudo install -o root -g wheel -m 0755 bin/macpad-7zz "\$dest/bin/macpad-7zz.new"
+sudo mv -f "\$dest/bin/macpad-7zz.new" "\$dest/bin/macpad-7zz"
+cmp -s bin/macpad-7zz "\$dest/bin/macpad-7zz"
+hash=\$(ldid -arch arm64 -h "\$dest/bin/macpad-7zz" | grep CDHash= | cut -c8-)
+[ -n "\$hash" ]
+sudo /var/jb/usr/bin/jbctl trustcache add "\$hash" >/dev/null
+/var/jb/usr/bin/python3 -IB '$REMOTE_PROJECT/misc/macws_archive_reader.py' probe --required
+REMOTE
+    fi
+    run_privileged_device_script <<REMOTE
+set -euo pipefail
+cd '$REMOTE_PROJECT/layout/usr/macOS/bin'
+dest=/var/jb/usr/macOS/bin
+sudo install -d -o root -g wheel -m 0755 "\$dest/macws_apps"
+for f in macws_apps/{__init__,archive,bundle,components,diagnostics,inspection,install,license,maintenance,pkg,requirements,services,tree}.py macws_verify_code_signature.py macws_install_app.py; do
+    sudo install -o root -g wheel -m 0644 "\$f" "\$dest/\$f"
+    cmp -s "\$f" "\$dest/\$f"
+done
+/var/jb/usr/bin/python3 -I -B "\$dest/macws_install_app.py" --help >/dev/null
+REMOTE
+}
+
+deploy_shader_tools() {
+    echo "==> Verifying device Metal libraries and their compiler inputs"
+    run_privileged_device_script <<REMOTE
+set -euo pipefail
+cd '$REMOTE_PROJECT'
+dest=/var/jb/usr/macOS/bin
+for name in metal2metal_reader.py metal2metal_profiles.py metal2metal_manifest.py \
+            repack_metallib_macabi.py metal2metal.py ensure_office_metal2metal.py; do
+    if ! cmp -s "misc/\$name" "\$dest/\$name"; then
+        sudo install -o root -g wheel -m 0644 "misc/\$name" "\$dest/\$name"
+        cmp -s "misc/\$name" "\$dest/\$name"
+    fi
+done
+for name in ensure_quartzcore_compat.sh ensure_metal2metal_compat.sh; do
+    from="layout/usr/macOS/bin/\$name"
+    if ! cmp -s "\$from" "\$dest/\$name"; then
+        sudo install -o root -g wheel -m 0755 "\$from" "\$dest/\$name"
+        cmp -s "\$from" "\$dest/\$name"
+    fi
+done
+sudo bash "\$dest/ensure_metal2metal_compat.sh"
+REMOTE
+}
+
 deploy_runtime_assets() {
+    # A partial scripts-only upgrade must not break an existing repair path.
+    device_ssh "set -e; \
+        ctl=/var/jb/usr/macOS/bin/macwsworkspacectl; \
+        for operation in register-settings-extensions verify-image-filter verify-file-icon; do \
+            grep -Fqa \"\$operation\" \"\$ctl\"; \
+        done; \
+        cmp -s \"\$ctl\" /var/mnt/rootfs/usr/local/bin/macwsworkspacectl" || {
+        echo "Workspace tool pair could not be verified. Run --component catalog before updating scripts." >&2
+        return 1
+    }
+    deploy_shader_tools
     echo "==> Deploying scripts/plists only (no compiler or package install)"
     run_privileged_device_script <<REMOTE
 set -euo pipefail
@@ -531,13 +660,11 @@ sudo install -o root -g wheel -m 0755 \
     "\$PROJECT/layout/usr/macOS/bin/ensure_objc_trampolines_arm64.py" \
     /var/jb/usr/macOS/bin/ensure_objc_trampolines_arm64.py
 sudo install -o root -g wheel -m 0755 \
-    "\$PROJECT/layout/usr/macOS/bin/ensure_metal2metal_compat.sh" \
-    /var/jb/usr/macOS/bin/ensure_metal2metal_compat.sh
-sudo install -o root -g wheel -m 0644 \
-    "\$PROJECT/misc/metal2metal.py" \
-    "\$PROJECT/misc/metal2metal_manifest.py" \
-    "\$PROJECT/misc/metal2metal_profiles.py" \
-    "\$PROJECT/misc/repack_metallib_macabi.py" \
+    "\$PROJECT/layout/usr/macOS/bin/macws_boot_trust.py" \
+    "\$PROJECT/layout/usr/macOS/bin/macws_macho_dependencies.py" \
+    "\$PROJECT/layout/usr/macOS/bin/macws_system_app_prepare.py" \
+    "\$PROJECT/layout/usr/macOS/bin/macws_verify_code_signature.py" \
+    "\$PROJECT/layout/usr/macOS/bin/sign_installed.sh" \
     /var/jb/usr/macOS/bin/
 sudo install -o root -g wheel -m 0644 \
     "\$PROJECT/misc/com.macwsguide.steam.runtime.plist" \
@@ -545,7 +672,6 @@ sudo install -o root -g wheel -m 0644 \
 sudo install -o root -g wheel -m 0644 \
     "\$PROJECT/misc/com.macwsguide.vscode.plist" \
     /var/jb/usr/macOS/gui-launchd/com.macwsguide.vscode.plist
-sudo bash /var/jb/usr/macOS/bin/ensure_metal2metal_compat.sh
 cmp -s "\$PROJECT/layout/usr/macOS/bin/ensure_steam_trust.sh" \
     /var/jb/usr/macOS/bin/ensure_steam_trust.sh
 cmp -s "\$PROJECT/layout/usr/macOS/bin/prepare_steam_runtime.sh" \
@@ -556,6 +682,16 @@ cmp -s "\$PROJECT/layout/usr/macOS/bin/ensure_settings_extensions_runtime.sh" \
     /var/jb/usr/macOS/bin/ensure_settings_extensions_runtime.sh
 cmp -s "\$PROJECT/layout/usr/macOS/bin/ensure_objc_trampolines_arm64.py" \
     /var/jb/usr/macOS/bin/ensure_objc_trampolines_arm64.py
+cmp -s "\$PROJECT/layout/usr/macOS/bin/macws_boot_trust.py" \
+    /var/jb/usr/macOS/bin/macws_boot_trust.py
+cmp -s "\$PROJECT/layout/usr/macOS/bin/macws_macho_dependencies.py" \
+    /var/jb/usr/macOS/bin/macws_macho_dependencies.py
+cmp -s "\$PROJECT/layout/usr/macOS/bin/macws_system_app_prepare.py" \
+    /var/jb/usr/macOS/bin/macws_system_app_prepare.py
+cmp -s "\$PROJECT/layout/usr/macOS/bin/macws_verify_code_signature.py" \
+    /var/jb/usr/macOS/bin/macws_verify_code_signature.py
+cmp -s "\$PROJECT/layout/usr/macOS/bin/sign_installed.sh" \
+    /var/jb/usr/macOS/bin/sign_installed.sh
 cmp -s "\$PROJECT/layout/usr/macOS/bin/ensure_metal2metal_compat.sh" \
     /var/jb/usr/macOS/bin/ensure_metal2metal_compat.sh
 cmp -s "\$PROJECT/misc/com.macwsguide.steam.runtime.plist" \
@@ -579,8 +715,11 @@ cd '$REMOTE_PROJECT'
 if find .theos ! -user "\$(id -u)" -print -quit 2>/dev/null | grep -q .; then
     sudo chown -R "\$(id -u):\$(id -g)" .theos
 fi
-THEOS='$THEOS_PATH' bash misc/build_on_ios.sh --resume
+APP_ARCHIVE_READER='$APP_READER_PATH' THEOS='$THEOS_PATH' bash misc/build_on_ios.sh --resume
 REMOTE
+    if [ -n "$APP_READER_PATH" ] || [ "$REQUIRE_DMG" = 1 ]; then
+        device_ssh "/var/jb/usr/bin/python3 -IB '$REMOTE_PROJECT/misc/macws_archive_reader.py' probe --required"
+    fi
 }
 
 verify_runtime_artifacts() {
@@ -589,6 +728,11 @@ verify_runtime_artifacts() {
         cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/macos_gui.sh' /var/jb/usr/macOS/bin/macos_gui.sh; \
         cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/ensure_settings_extensions_runtime.sh' /var/jb/usr/macOS/bin/ensure_settings_extensions_runtime.sh; \
         cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/ensure_objc_trampolines_arm64.py' /var/jb/usr/macOS/bin/ensure_objc_trampolines_arm64.py; \
+        cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/macws_boot_trust.py' /var/jb/usr/macOS/bin/macws_boot_trust.py; \
+        cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/macws_macho_dependencies.py' /var/jb/usr/macOS/bin/macws_macho_dependencies.py; \
+        cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/macws_system_app_prepare.py' /var/jb/usr/macOS/bin/macws_system_app_prepare.py; \
+        cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/macws_verify_code_signature.py' /var/jb/usr/macOS/bin/macws_verify_code_signature.py; \
+        cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/sign_installed.sh' /var/jb/usr/macOS/bin/sign_installed.sh; \
         cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/prepare_steam_runtime.sh' /var/jb/usr/macOS/bin/prepare_steam_runtime.sh; \
         cmp -s '$REMOTE_PROJECT/layout/usr/macOS/bin/ensure_metal2metal_compat.sh' /var/jb/usr/macOS/bin/ensure_metal2metal_compat.sh; \
         /var/jb/usr/bin/python3 -c 'import plistlib,sys; a=plistlib.load(open(sys.argv[1],\"rb\")); b=plistlib.load(open(sys.argv[2],\"rb\")); assert a == b' '$REMOTE_PROJECT/misc/com.macwsguide.steam.runtime.plist' /var/jb/usr/macOS/gui-launchd/com.macwsguide.steam.runtime.plist; \
@@ -635,6 +779,14 @@ REMOTE
         cat /var/mnt/rootfs/private/tmp/macws_final_composite.state"
 }
 
+case "$COMPONENT" in
+    apps|app-tools|runtime|full) ;;
+    *) if [ "$REQUIRE_DMG" = 1 ]; then
+        echo '--require-dmg requires apps, app-tools, runtime or full' >&2
+        exit 2
+    fi ;;
+esac
+
 if [ "$DO_SYNC" -eq 1 ]; then
     sync_source
 else
@@ -642,22 +794,34 @@ else
 fi
 
 case "$COMPONENT" in
+    apps|app-tools|runtime|full) sync_app_reader ;;
+esac
+
+case "$COMPONENT" in
     sync|verify) ;;
-    runtime) deploy_runtime_assets ;;
+    runtime) deploy_runtime_assets; deploy_app_installer ;;
     display) build_display ;;
-    input) build_input ;;
-    workspace) deploy_runtime_assets; build_workspace ;;
+    input|input-only) build_input ;;
+    workspace) build_workspace; deploy_runtime_assets ;;
+    catalog) build_workspace ;;
     host) build_host ;;
+    apps) deploy_app_installer; build_hostd; build_host ;;
+    app-tools) deploy_app_installer ;;
+    shaders) deploy_shader_tools ;;
     hostd) deploy_runtime_assets; build_hostd ;;
+    hostd-only) build_hostd ;;
     compiler) build_compiler ;;
-    libmachook) build_libmachook ;;
-    metal) build_hostd; build_libmachook ;;
+    libmachook|hooks-only) build_libmachook ;;
+    metal) deploy_shader_tools; build_hostd; build_libmachook ;;
     full) build_full ;;
 esac
 
-if [ "$COMPONENT" != sync ] && [ "$COMPONENT" != verify ]; then
-    verify_runtime_artifacts
-fi
+# Keep the normal runtime contract on every original deployment route.
+# Narrow updates compare their own output and leave unrelated scripts intact.
+case "$COMPONENT" in
+    sync|verify|input-only|catalog|hostd-only|apps|app-tools|shaders|hooks-only) ;;
+    *) verify_runtime_artifacts ;;
+esac
 if [ "$RESTART_WORKSPACE" -eq 1 ]; then
     restart_workspace
 fi
