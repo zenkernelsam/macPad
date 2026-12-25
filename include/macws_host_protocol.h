@@ -9,7 +9,8 @@
 #define MACWS_INPUT_DOCUMENT_VERSION 6u
 #define MACWS_INPUT_QUIT_VERSION 7u
 #define MACWS_INPUT_KEYBOARD_VERSION 8u
-#define MACWS_INPUT_VERSION 9u
+#define MACWS_INPUT_RELATIVE_VERSION 9u
+#define MACWS_INPUT_VERSION 10u
 #define MACWS_INPUT_CONTACT_DIAGNOSTIC 0x44494147u /* "DIAG" */
 #define MACWS_INPUT_WINDOW_SCENE_FLAG UINT64_C(0x0000000080000000)
 #define MACWS_TARGET_PROBE_MAGIC 0x4d575450u /* "MWTP" */
@@ -213,8 +214,8 @@ enum {
     // sceneID is a nonzero hostd-generated nonce naming a mode-0600 sidecar
     // that contains only already-validated absolute document paths.  This is
     // version 6's replacement for the missing cross-process AppleEvent
-    // endpoint; the receiver constructs kAEOpenDocuments and passes it to
-    // NSApplication's normal Ventura open-event handler.
+    // endpoint. The receiver uses the owning application’s document
+    // controller, delegate or AppKit handler for each file once.
     MacWSInputKindOpenDocuments = 24,
     // Deliver the standard application-quit lifecycle inside the exact
     // directly-exec'd AppKit process. Dock's ordinary aevt/quit AppleEvent
@@ -237,10 +238,14 @@ enum {
     // Both remain exact-window records and must never be reinterpreted as an
     // absolute WindowServer cursor position.
     MacWSInputKindRelativePointer = 27,
+    // Exact-window held button snapshot for Game Camera. buttons is the
+    // complete primary/secondary mask (bits 0/1); zero releases the route.
+    // It is independent of atomic taps and buffered AppKit control tracking.
+    MacWSInputKindGameButtons = 28,
 };
 
 // ABI 6 added OpenDocuments, ABI 7 PerformQuit, ABI 8 a keyboard snapshot,
-// and ABI 9 pointer-locked relative motion.
+// ABI 9 pointer-locked relative motion, ABI 10 exact held game buttons.
 // The packed record
 // itself is still the
 // 84-byte ABI introduced by version 5.  During a package upgrade, UIKit Host,
@@ -248,7 +253,7 @@ enum {
 // mapped code atomically.  Keep every pre-existing kind on the version-5 wire
 // dialect and let current receivers accept either dialect for those kinds.
 // OpenDocuments stays on version 6 for rolling-upgrade compatibility and
-// accepts v7/v8/v9 as well. PerformQuit stays on the v7 wire because older
+// accepts v7/v8/v9/v10 as well. PerformQuit stays on the v7 wire because older
 // endpoints do not implement the AppKit lifecycle transaction.
 static inline int MacWSInputVersionSupportsKind(uint16_t version,
                                                 MacWSInputKind kind) {
@@ -256,22 +261,29 @@ static inline int MacWSInputVersionSupportsKind(uint16_t version,
         return version == MACWS_INPUT_DOCUMENT_VERSION ||
             version == MACWS_INPUT_QUIT_VERSION ||
             version == MACWS_INPUT_KEYBOARD_VERSION ||
+            version == MACWS_INPUT_RELATIVE_VERSION ||
             version == MACWS_INPUT_VERSION;
     if (kind == MacWSInputKindPerformQuit)
         return version == MACWS_INPUT_QUIT_VERSION ||
             version == MACWS_INPUT_KEYBOARD_VERSION ||
+            version == MACWS_INPUT_RELATIVE_VERSION ||
             version == MACWS_INPUT_VERSION;
     if (kind == MacWSInputKindModifierSnapshot)
         return version == MACWS_INPUT_KEYBOARD_VERSION ||
+            version == MACWS_INPUT_RELATIVE_VERSION ||
             version == MACWS_INPUT_VERSION;
-    if (kind == MacWSInputKindRelativePointer)
+    if (kind == MacWSInputKindGameButtons)
         return version == MACWS_INPUT_VERSION;
+    if (kind == MacWSInputKindRelativePointer)
+        return version == MACWS_INPUT_RELATIVE_VERSION ||
+            version == MACWS_INPUT_VERSION;
     return kind >= MacWSInputKindTouchDown &&
         kind <= MacWSInputKindPerformPaste &&
         (version == MACWS_INPUT_LEGACY_VERSION ||
          version == MACWS_INPUT_DOCUMENT_VERSION ||
          version == MACWS_INPUT_QUIT_VERSION ||
          version == MACWS_INPUT_KEYBOARD_VERSION ||
+         version == MACWS_INPUT_RELATIVE_VERSION ||
          version == MACWS_INPUT_VERSION);
 }
 
@@ -283,6 +295,8 @@ static inline uint16_t MacWSInputWireVersionForKind(MacWSInputKind kind) {
     if (kind == MacWSInputKindModifierSnapshot)
         return MACWS_INPUT_KEYBOARD_VERSION;
     if (kind == MacWSInputKindRelativePointer)
+        return MACWS_INPUT_RELATIVE_VERSION;
+    if (kind == MacWSInputKindGameButtons)
         return MACWS_INPUT_VERSION;
     return MACWS_INPUT_LEGACY_VERSION;
 }
@@ -291,6 +305,7 @@ static inline uint16_t MacWSInputWireVersionForKind(MacWSInputKind kind) {
     "/private/tmp/macws_open_documents"
 #define MACWS_OPEN_DOCUMENT_ACK_MAGIC 0x4d574f41u /* "MWOA" */
 #define MACWS_OPEN_DOCUMENT_ACK_VERSION 1u
+#define MACWS_DOCUMENT_REPLY_SECONDS 30.0
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -298,6 +313,9 @@ typedef struct __attribute__((packed)) {
     uint16_t size;
     uint64_t nonce;
     int32_t targetPID;
+    // The full requested count acknowledges the batch. Zero declines it,
+    // including a possible partial open. Never replay a failed batch.
+    // No other count is valid for this transaction.
     uint32_t acceptedCount;
 } MacWSOpenDocumentAck;
 
@@ -415,6 +433,8 @@ enum {
     // endpoint keeps its native per-window scroll target latched across that
     // boundary; without this explicit contract it must end the session now.
     MacWSInputFlagScrollWillMomentum = 1u << 7,
+    // Kind-specific alias for a primary tap, never a held or indirect click.
+    MacWSInputFlagDirectTouchTap = 1u << 7,
     MacWSInputFlagScrollBegan = 1u << 8,
     MacWSInputFlagScrollChanged = 1u << 9,
     MacWSInputFlagScrollEnded = 1u << 10,

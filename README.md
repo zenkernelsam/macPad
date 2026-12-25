@@ -132,6 +132,34 @@ sudo bash /var/jb/var/mobile/macPad/misc/cleanup_all.sh
 
 Do not repeatedly restart WindowServer while it is looping.
 
+## Install a Mac application
+
+In **Control Center → Apps**, choose **Install App…** and select a trusted Apple silicon
+or Universal Mac application in Files. Confirm the import and choose **Open App**.
+Use **Installed Apps** to search by name, version or ID. The importer supports
+.app, ZIP, compatible HFS+/APFS DMG and a subset of offline flat PKG files,
+including packages with private app fonts. Review any license before installing.
+Execution still depends on iPadOS policy and the macOS services the app requires.
+
+Choose **Apps → Open Document…** to send a copy from Files to a Mac app.
+Use **System → Compatibility Check…** to test the user session and macOS
+WebKit offline. **Include Network Check** adds separate HTTPS and webpage
+checks against `https://example.com/`. On the tested M1, HTTPS returned the
+expected text, but native WebKit and Safari could not display the page.
+See the [installation guide](docs/app-installation.md) and
+[device results](docs/evidence/macpad-native-import-session-20261215.md).
+
+Tap **ⓘ** in **Installed Apps** to check a specific copy without launching it.
+When a launch fails, **Other Copies…** lists local alternatives if available.
+To try a workspace copy in your own library, check its path and choose
+**Copy to My Apps…**. To roll back a managed update, choose **Backups**
+and the saved version, then **Back Up and Restore**. Backups use disk space.
+If a document from Files fails to open, choose
+**Preview** or **Open With…** for the existing copy. **Controls** contains touch, keyboard,
+display and language settings. **System** contains workspace status and repair.
+
+[安装说明 / Installation guide](docs/app-installation.md) · [七阶段与验收 / Compatibility roadmap](docs/macpad-compatibility.md) · [安装与重开实测 / App launch results](docs/evidence/macpad-app-recovery-20261215.md)
+
 ## Develop and deploy changes
 
 Use the content-verified device pipeline rather than overwriting a live signed
@@ -234,3 +262,8 @@ For reliable agent work:
 - [khanhduytran0/MacWSBootingGuide](https://github.com/khanhduytran0/MacWSBootingGuide)
 - [zhuowei/iOS-run-macOS-executables-tools](https://github.com/zhuowei/iOS-run-macOS-executables-tools)
 - [Asahi Linux](https://asahilinux.org/)
+
+The optional CS2 driver source, pinned manifest and prepare/build entry point
+are in [ports/cs2/moltenvk](ports/cs2/moltenvk/README.md). This research profile
+is separate from the normal macPad build; its dated evidence records the
+remaining runtime limits.

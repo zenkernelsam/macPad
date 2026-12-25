@@ -380,6 +380,16 @@ Power, heat and memory:
   MacWSHost leaves the iOS idle timer enabled. `macwshostd` observes the real
   lock state, publishes workspace sleep/wake, and pauses the macOS display
   completion boundary while locked.
+- The native location bridge retires its manager on workspace sleep and
+  registers a fresh provider on wake. Startup, refresh, authorization retries,
+  and queued fixes must consult the durable hostd sleep marker. An unbounded
+  watchdog skips launchd queries and PID writes while that marker exists and
+  its cached WindowServer PID is alive; missing/dead servers still recover.
+  The 2026-10-12 observation confirmed no MacWS location entries during lock
+  and about 6.8 unplugged hours at 82% -> 80%. The complete post-charge interval
+  was 86% -> 80% in about 12 hours. These are observations, not a guaranteed
+  eighteen-hour battery limit; gauge relaxation affected the overnight data.
+  See `docs/evidence/standby-location-watchdog-20261011.json`.
 - Idle scenes use event-driven/latest-state delivery and a 100-ms idle
   completion cadence. Close TestUFO/Aquarium/video pages after every run;
   multiple hidden benchmarks are real workload, not harmless tabs.
@@ -395,6 +405,360 @@ Power, heat and memory:
 
 Application-specific memory:
 
+**Workspace signing history and Control Center imports**
+
+- The workspace historically used `postinst.sh` for deployment,
+  `sign_installed.sh` for installed software and `autosignd` for on-demand
+  signing. The Guide records [Office and Valheim installation](https://github.com/DCMMC/MacWSBootingGuide/blob/cb2db2f34f57d2e87d319a64a3182f58e4cae433/docs/evidence/app-smoke-20260810/README.md)
+  and [the htop dependency failure](https://github.com/DCMMC/MacWSBootingGuide/blob/cb2db2f34f57d2e87d319a64a3182f58e4cae433/docs/evidence/autosignd-dependency-closure-20260906.md).
+  Those observations cover specific installations and launches.
+- Control Center imports use `macws_install_app.py` as UID 501. The importer
+  preserves original signatures and does not invoke the workspace signing
+  tools. It checks the selected main executable and performs bounded code-page
+  checks on auxiliary components. Keep whole-bundle scans off ordinary launches.
+  Report incomplete coverage separately. Only restore an auxiliary executable's
+  missing owner execute bit in staging for a DOS ZIP member without Unix modes,
+  after positive native image and code-page checks. Preserve explicit modes.
+  Keep the traversal order stable across update preview and confirmation. See
+  `docs/evidence/macpad-import-integrity-20261215.md`.
+- In the AMFI message `unsuitable CT policy 0x20`, the value `0x20` (decimal
+  32) identifies the Developer ID policy in [Apple's CoreTrust header](https://github.com/apple-oss-distributions/xnu/blob/xnu-8792.81.2/EXTERNAL_HEADERS/coretrust/CTEvaluate.h#L182).
+  Code-page integrity alone cannot establish OS admission. The two Sublime
+  Text 4200 copies had matching arm64 `__text` hashes and different signing
+  identifiers. The preparation history is incomplete. No trial established
+  that re-signing alone explained the different outcomes. See
+  `docs/evidence/macpad-app-recovery-20261215.md`.
+
+**Sublime Text 4200 provenance and acceptance**
+
+- The Guide's `origin/feat/window-content-rendering` commit `22512e7`
+  contains `misc/electron/findings/sublime-text-works.md` (2026-06-16).
+  The note names the vendor archive `sublime_text_build_4200_mac.zip` and
+  `sign_installed.sh`. It records PID 63170 alive for 2:19, with no file
+  hash or editing test. The origin of the later workspace copy remains
+  unverified.
+- On 2026-09-03, `4574f73` added the plugin host adapter in
+  `libmachook/Compatibility/MacWSSublimeProcess.m`. It uses `posix_spawnp`
+  for the exact 4200 main image and call site (RE-confirmed via arm64
+  `sublime_text+0x26d3b8`). This concerns child processes after launch.
+  The adapter now also recognizes top-level user library copies and
+  retains the UUID, executable and call instruction checks. See
+  `docs/evidence/macpad-app-install-20261215.md` for both plugin hosts.
+- On 2026-12-15 the M1 (iPad13,6 / 20D67) used the ordinary importer to
+  copy the existing `/Applications/Sublime Text (4200).app` into
+  `/Users/mobile/Applications`. The fixed shortcut points to
+  `/Applications/Sublime Text.app`, which reported 4215 on this device.
+  The user library test showed the editor and both plugin hosts. PID 36882
+  opened the test document, saved the edited text `macpad saved 4200` and
+  exited. A new `open-documents` request launched PID 37258, which showed
+  the saved text in window 321. See `docs/evidence/macpad-editor-web-20261215.md`.
+  The unmodified vendor 4200 download was denied before its first window.
+  The user library trial covers only the previously prepared 4200 copy.
+- [Follow-up binary comparison](docs/evidence/macpad-import-ownership-20261216.md#same-build-binary-comparison)
+  found equal UUIDs, direct dependencies and all 378 file-backed sections
+  across nine executable files and both architectures. Differences inside
+  the slices were confined to the embedded signature and its size metadata.
+  The normal NSWorkspace open failed even for the prepared copy. Keep that
+  result separate from the original app's explicit AMFI rejection via hostd.
+
+**Import ownership and session controls on M1**
+
+- [Native WebKit callsite trace](docs/evidence/macpad-webkit-callsite-20261217.md),
+  December 16–17. The installed macOS WebKit UUID is
+  72317905-49DA-3A07-A8C1-D93B91F653CB and libxpc is
+  F3F19227-FF8F-389C-A094-6F4C16E458AF. LLDB on the project CLI confirmed
+  the bundle constructor, one-shot instance call and unchanged name/queue
+  after the actual installed hook. The slow activation lookup returned
+  raw 0x9f with a same-PID WebContent denial. Do not equate that number
+  with an errno or the earlier fixture error 3. No page result passed.
+  The repository signing tools use ad-hoc signatures and trustcache,
+  without a developer-account identity. A separate user tool remains
+  unidentified. Do not infer its absence from the default-keychain query.
+
+- [M1 import and session evidence](docs/evidence/macpad-import-ownership-20261216.md)
+  on December 16. The daemon answered its health check. Its log included
+  the prepared editor's two plugin hosts and no original download path.
+  Restoring all 69 in-bundle ZIP sidecars brought the vendor comparison to
+  152/152 matching file digests. The independent AMFI rejection persisted.
+  Preserve these files as non-executable data only. Keep SharedSupport/bin
+  within the same inspection budgets. A reader format listing alone cannot
+  establish a DMG launch. The APFS trial used a copy of Ventura Preview.
+- Accept alternate Unicode spellings of an imported leaf only after
+  verifying the exact regular file under the guest root. A new generic
+  system handler for one canonical mobile-owned import uses UID 501.
+  Preserve live sessions and fixed launch profiles. The root copy fallback
+  hands off only its own verified, open descriptor. An old root-owned save
+  is outside that change. Verify saved bytes and the other editor's view.
+- The opt-in AppKit controls on M1 distinguished a successful loopback,
+  named application service lookup error 3, HTML import Cocoa 4099 and
+  explicit WebKit service denials. Keep those outcomes separate. A desktop
+  Mac passed all four. Safari in the mobile session remained blank with
+  offline content, example.com and apple.com.
+
+**Shared compatibility checks (M1, 2026-12-15)**
+
+- Keep the iPadOS tool path in hostd. UID 501 user applications and
+  RunUserWorkspaceTask use /usr/bin:/bin:/usr/sbin:/sbin inside Ventura.
+  In the same guest shell, stat resolved to a host command and exited 134
+  before the change. With the guest path it agreed with /usr/bin/stat.
+  A successful catalog lookup, a Control Center launch and a direct
+  NSWorkspace launch are separate tests. See the [M1 session comparison](docs/evidence/macpad-package-service-runtime-20261216.md#guest-command-lookup).
+- December 16 runtime update in
+  `docs/evidence/macpad-package-service-runtime-20261216.md`. PID 7702
+  changed from desktop TextEdit to a user editor while its old root socket
+  and metrics survived. Prepare only the two validated names of a fresh
+  suspended GUI child. A running app's observations must match the UID and
+  be at least as recent as its birth. Never clean a reused session. Only the
+  initial waiter may reap its exact child before asynchronous handoff.
+  For openFiles: preserve inline AppKit cancellation and failure. No reply
+  means delivery only. Never replay a dispatched batch.
+- Desktop service transport and instance handling are one decision. Only
+  the documented singleton consumes activation metadata, once per actual
+  XPC object. Do not generalize that rule to app-scoped services. Both
+  native WebKit clients still reported denied lookups. Content thumbnails
+  also failed after refreshing the two desktop Quick Look jobs. During
+  explicit repair verify a real recent-document snapshot before replacing
+  desktop agents. Preserve healthy jobs and stop on an uncertain inventory.
+- Standalone app and font components may share a flat product. Enforce
+  package-wide limits and require an app overall. M1 accepted the test
+  TextEdit PKG and Preview APFS DMG with existing guest executables. A
+  fresh vendor 4200 ZIP preserved its main image and failed CT policy 0x20
+  again after restore. Prepared 4200 opened and edited the PKG app's text.
+- December 16 follow-up in
+  `docs/evidence/macpad-native-document-routing-20261216.md`. Match a user
+  app's extension without case, preserving the exact bundle and executable.
+  Never instantiate NSApp to classify a helper. Confirm the same process
+  birth, UID and socket generation before delivery and after its private
+  reply. Wait for every managed NSDocumentController completion. A void
+  delegate confirms dispatch only. Do not replay a mixed or declined batch.
+  Let AppKit order multiple newly visible, unkeyed windows in fullscreen.
+  Sending makeKey to one of them put Untitled over the requested file on
+  two cold opens. Four fresh opens showed the requested text after the fix.
+  Prepared Sublime and macOS Preview passed content and interaction trials.
+  One Sublime capture showed a partial edit despite complete saved bytes.
+  Safari showed the requested URL once but neither local nor online content.
+- Use native Ventura consumers for acceptance. Never count an iPadOS
+  web view or another browser as a macOS WebKit result. On an awake, cool
+  workspace, `misc/macws_session_check.sh` runs separate UID 501 processes.
+  Only `--network` requests HTTPS. The M1 passed reentrant login, coordinated
+  file reads and the Foundation response body. Both native WebKit probes
+  failed during WebContent activation, including the offline button page.
+  Safari had the same denied lookup. The prior allocator failure occurred
+  in a different, retired experiment. Do not conflate either with exec
+  admission. The original VLC 3.0.24 arm64 DMG preserved its main executable
+  and failed exec policy before the first window. See
+  `docs/evidence/macpad-editor-web-20261215.md`.
+- Control Center's System → Compatibility Check runs separate UID 501
+  session and offline DOM / snapshot checks. Only Include Network Check
+  adds HTTPS and the online WebKit check. On M1 the six user directories
+  and HTTPS body passed. Both WebKit runs ended at request (42). Native
+  Safari's service lookups were denied again. Count matching log lines
+  separately from app lifetimes. Keep the Safari interaction test open.
+- Imports can include private package fonts. Keep them with the exact
+  version's receipt across backup, update and restore. Register in the
+  matching app process only. Never persist license acceptance or run an
+  installer script. TextEdit and prepared Sublime passed editing and
+  saving. Calculator registered its test font without a capturable window.
+  SF Symbols 6 reached localized preview only. See
+  `docs/evidence/macpad-native-import-session-20261215.md`.
+- Keep the declared desktop Mach listeners consistent across early and
+  shared-cache constructors. Application-scoped XPC bundles have distinct
+  ownership and instance semantics. Use `macws_app_matrix.py --services`
+  for an exact application and `--framework` for explicit versioned system
+  images. Correlate a short, single-lifetime PID trace using
+  `macws_app_runtime.py --services-from`. A matching manifest is only a
+  declaration. Verify the operation, visible result and interaction under
+  the intended owner. Keep all extra checks off startup and frame paths.
+
+- The local app library uses the Host catalog and installer in
+  `MacWSHost/Launch/`, the unprivileged helper in
+  `layout/usr/macOS/bin/macws_apps/`, and hostd's canonical bundle resolver.
+  Preserve explicit confirmation, no-overwrite publication and the separate
+  Open action. The new library is `/Users/mobile/Applications` (UID 501).
+  Never retry failed downloads as root. Existing provisioned paths retain
+  their own launch profiles. Keep Steam IPC dispatch outside the GUI queue.
+- On iPad13,6 / 20D67, Hex Fiend 2.18.1 failed exec policy. Archive extraction,
+  code-page consistency, OS admission and usable UI require separate evidence.
+  A panel-only launch may enter the full workspace only from the exact
+  AppKit metrics generation.
+  Do not count zero IDs or transient windows. On stop, check the owner PID
+  and guest executable before terminating a user session. See
+  `docs/evidence/macpad-app-install-20261215.md`.
+
+- The 2026-12-15 compatibility passes cover shared service and input routes,
+  explicit document delivery, installed-app inspection and a limited matrix.
+  Keep macOS platform minima separate from Mac Catalyst deployment targets.
+  The latter are inspection-only. Direct imports and a readable main image
+  cannot predict platform admission. The M1 rejected IINA 1.5.2 and Sublime
+  Text 4215 even though neither report identified a missing direct import.
+  See `docs/evidence/macpad-compatibility-20261215.md`.
+- A document can create the first window. Resolve the exact executable and
+  recheck the process and AppInput endpoint owner before dispatch. Publish
+  the private sidecar for that UID and require the matching private ACK.
+  Never substitute a prior foreground PID. A failed default handler may
+  already have received the event, so only the user's explicit Open With
+  choice can request a second delivery. Do not import a second copy.
+- Preserve the provider UUID directory when offering Open With. Rank declared
+  types without dropping other apps. Shutdown also owns standalone top-level
+  custom-path sessions. Exclude nested helpers and managed jobs and recheck
+  executable identity before signaling, including after a TERM grace period.
+  Failure to confirm ownership must preserve the process.
+- The earlier four phases cover capabilities. See `docs/macpad-compatibility.md`.
+  On the M1, a 12-app read-only pass inspected 28 components. All results
+  remained untested. Safari showed its shell while WebKit XPC lookups were
+  denied. LaunchServices exposed 49 Settings records including the nested
+  General extension, yet its exec failed. AppleID and Headphone extensions
+  appeared while Appearance was selected. Keep catalog, observed process,
+  service response, content and interaction separate. Never retire a visible
+  shell as windowless on an extension timeout. Use the bounded offline
+  `misc/macws_app_runtime.py` only within one process lifetime.
+- Direct fullscreen finger taps can borrow the cursor for a system-surface
+  click. Restore the real prior position only for a confirmed different owner.
+  Preserve actual pointer hover, drag, exact-window and legacy behavior.
+  The protocol replay cleared Dock magnification. Hardware timing is pending.
+- Control Center pages share the same Scene and targets. Repeated workspace
+  START waits for fresh job state on the serialized queue. Reuse requires
+  the live service set, sockets, root and ready state. Leave incomplete live
+  sessions intact. Preserve explicit repair. SQLite resource read batches
+  never replace a fresh stat or a final image recheck.
+- AudioUnit forwarding must never call its own replacement. Check the
+  resolved function and the bound framework import. On the original Weather
+  capture a Swift task consumed 0.681 of 0.682 CPU seconds. A later populated
+  weather view had a different workload. Do not use this as a power A/B.
+
+- Native user-session follow-up, 2026-12-15. Use
+  `macwshostd/Applications/MacWSUserEnvironment.h` for user-library launches,
+  document resolution and user catalog work. UID 501 alone missed
+  PersistentPreferencesReady on 20D67. With the session marker the read
+  returned 1. Keep the real UID and home, the private temporary directory
+  when available and the shared DesktopServices rules. Never apply the
+  marker to privileged profiles as a substitute for correct ownership.
+- Library launch holds the shared Applications directory lock across the
+  final manifest check and launch. Maintenance takes the exclusive lock.
+  Only the declared executable in a visible top-level application is a
+  user launch target. Never launch a backup, staging tree or helper by
+  path. Keep receipts private and backups reversible. Do not adopt older
+  copies or equate name and ID with publisher authenticity.
+- Keep executable, PID, effective UID and process birth together on reuse,
+  retirement and reaping. Coalesce catalog work per live instance. Register
+  only after the process and its window or document endpoint are verified.
+  Use a fresh reader for exact URL and platform checks. Two same-process
+  lookups stayed stale for two seconds on the M1. A successful registration
+  does not imply exec or XPC delivery. Preview from an imported snapshot
+  never acknowledges a document or changes a Quick Look failure.
+- The M1 imported HFS+, APFS and app-only PKG test payloads intact. Both
+  previously unadapted vendor samples (iTerm2 3.7.9 and Moonlight 6.1.0)
+  failed OS admission. The Mac XPC replay passed and the iPad copy was
+  denied before the first request. Safari still had two WebKit service
+  denials. See `docs/evidence/macpad-native-session-20261215.md` for the
+  seven-stage matrix, limits, artifact identities and outstanding tests.
+
+- See `docs/evidence/macpad-app-recovery-20261215.md` for the same-build
+  Sublime contrast. Capture Darwin basic exit reasons only for the exact
+  child before reaping. A signal or EXEC/BAD_MACHO alone cannot identify CT.
+  AppInput socket creation precedes AppKit. For first-window opens from the
+  user library wait for a valid metrics publication before sending a single
+  reopen. A document can create its first window and must not wait on this.
+  A matching ID is a discovery hint only. Copy workspace candidates through
+  the ordinary importer, never by changing login or inheriting a shortcut.
+  Identical re-import requires a whole-tree comparison. Restoring over an
+  installed copy binds both managed trees at review and confirmation, saves
+  the current copy and keeps Open separate. Keep ordinary restore exclusive.
+
+- The optional M2 CS2 runtime has separate game-side and native Host GPU
+  failure modes. After `MTLCommandBufferErrorAccessRevoked` / raw
+  `SubmissionsIgnored`, a live Host may receive game drawables while every
+  presentation fails. Count only successful visible callbacks. A native
+  Host restart restored this state on 2026-12-12. The authenticated,
+  rate-limited Host recovery transaction is implemented, with automatic
+  recurrence still awaiting device acceptance. Diagnostic screenshot and
+  gesture URLs accept `?pid=<target>` to select the represented Scene.
+  The optional MoltenVK legacy descriptor-copy patch has a native numeric
+  regression and an offline game trial, while the earlier official-match
+  GPU page fault remains unresolved. Do not turn those witnesses into an
+  all-match stability or sustained 40-FPS claim. The December 12 evening
+  trace additionally confirmed a cached texture view was registered, removed
+  inside `MVKImageViewPlane::getMTLTexture`, then used by a stale descriptor.
+  Parent/root/IOSurface introspection is not the source identity of a heap
+  alias view. The optional driver now retains the exact source passed to view
+  creation and uses that source as its cache key. Native M1 replay: the old
+  driver replaced a valid 3D-to-2D-array view 100/100 times; the corrected
+  driver replaced it 0/100 times, with 1024/1024 GPU-readback bytes correct.
+  That exact driver is installed in the optional M2 runtime; a subsequent
+  official-map load stayed alive but returned a Steam connection dialog.
+  A later warm Practice/Dust II run showed normal first-person output as its
+  timer advanced from 8:34 to 0:22 without logged device loss or fatal signal.
+  Exact-owner samples ranged from 30.8 to 50.7 visible FPS (1% lows 24–34);
+  this does not establish sustained 40 FPS. The Steam-cold run still stalled,
+  and round-end/next-map pixels and official-match continuity remain pending.
+  This is a proven view-cache fix, not whole-match acceptance. Trial cleanup
+  must restore only temporary observers to the latest verified functional
+  runtime, and a successful new artifact must be promoted and hash checked
+  before calling it deployed. See
+  `docs/evidence/ipad14-5-cs2-native-20261206/README.md`.
+- On M1, an AppKit document ACK preceded a synchronous IconServices wait.
+  Runtime-confirmed via sample1.txt, iconservicesagent.log and blurA2.log.
+  The MPSImage manifest covered 1825 functions, yet the installed Apple
+  reader rejected the LLVM 16 F11H bitcode. Keep both historic output
+  identities conditional on device decoding. Deep installation, upgrades and
+  preflight share one provisioner. Verify the guest paths and every module,
+  then check real pixels with `verify-image-filter 16`. No per-launch scan.
+  The repaired agent produced an icon and two editors exchanged saved text.
+  Stock NSWorkspace launch, original Bean execution and macOS WebKit still
+  failed independently. Keep desktop WebKit tests on Ventura. See
+  `docs/evidence/macpad-air-runtime-20261216.md`.
+- Keep the ordinary user importer available for launches during staging.
+  Hold the exclusive application directory lock for publication and
+  revalidate the source and directory identities. For simple multi-app
+  ZIPs validate every path and local header before choosing a subtree.
+  Bind selections as a single argument even when a path starts with "-".
+- A preferred LaunchServices URL may be another installed copy. Verify
+  registration by exact path. On M1 the native NSWorkspace reopen of a
+  live editor returned Cocoa 256 wrapping OSStatus -600. The GUI adapter
+  confirmed focus for both same-ID copies and prepared Sublime. Send one
+  legacy-version reopen only to the same live owner and require fresh
+  focused window metrics and the correct frontmost app. Keep cold starts,
+  documents and custom events separate. Check both libmachook architectures
+  for unsupported imports before deployment. The fresh CotEditor import
+  still failed execution. Safari and an independent macOS WebKit client
+  both logged service denials despite a passing HTTPS control. Require
+  rendered Ventura content and interaction. See
+  `docs/evidence/macpad-reopen-runtime-20261216.md`.
+- December 16 import and service follow-up in
+  `docs/evidence/macpad-import-content-20261216.md`. Preserve an app's
+  empty regular Finder `Icon\r` marker. Nested helper inspection shares
+  the existing byte, component and directory budgets. Check the exact
+  physical directory and executable before accepting canonical Unicode
+  variants. Preserve each receipt's spelling across backup and recovery,
+  including the live helper check. Never fold case or follow links for
+  this comparison. A visible menu, transient window or zero ID can keep
+  a process alive without qualifying as a Scene. Retain Cocoa failure
+  codes locally and wait for every document callback.
+- Original PeaZip 10.6.0 imported unchanged and failed exec policy (9/8).
+  Keep the original Sublime 4200 result (9/1 plus an AMFI log) distinct.
+  The prepared editor saved text and a new process displayed it. In
+  separate UID 501 checks JavaScriptCore and Foundation HTTPS passed.
+  The HTML importer reported Cocoa 4099 naming the TextKit agent. Both
+  Safari and an independent macOS WebKit client had denied lookups. These
+  are application-scoped services. A declaration, a script result, or an
+  HTTP body cannot establish a rendered page. Keep probes opt-in.
+- December 16, [application identity and service controls](docs/evidence/macpad-app-services-20261216.md).
+  Give generic provisioned launches the Ventura command path while preserving
+  the existing account and preferences. Do not change hostd's own tool path.
+  Static PKG defaults can explicitly select and enable a component. For a
+  declared outline, require agreement between choices, package IDs and
+  local payloads. Keep exact locale and package binding for license review.
+  Prepared Sublime and a packaged Ventura editor exchanged saved text.
+  Original MarkEdit 1.20.3 failed before document delivery with 9/1 and a
+  path-specific AMFI CT 0x20 message. Neither a workspace signer response
+  nor a successful import demonstrates first launch.
+- On M1 a registered UID 501 app matched its live AppKit identity, received
+  did-finish-launching and attached the view to NSWindow. Both macOS WebKit
+  tests still ended at request. Safari also showed no body and had the same
+  denied lookups. A private NSXPC loopback returned the correct UUID twice.
+  The independent embedded Echo service returned Cocoa 4099 with no verified
+  worker. Do not infer the WebKit policy decision from an Echo or HTML import
+  error. Keep the anonymous listener private to the opt-in test.
 - VS Code/Electron has exact adapters for address-space/JIT/W^X constraints,
   GPU rendering, audio and lifecycle. The current Code Mode host V8 crash is
   fixed at the exec boundary by injecting the existing page-granular W^X
@@ -416,6 +780,43 @@ Application-specific memory:
   VS Code and several other workloads have dated evidence. Do not generalize
   that to a new version or to unrecorded apps such as Edge/Asobi without a
   fresh visible-output and interaction witness.
+
+### Rapid game clicks and pointer disconnect follow-up (2026-12-14)
+
+- The user clarified that rapid repeated single clicks are failing; do not
+  reinterpret that report as holding an automatic weapon. Runtime on the M2
+  received every GameButtons snapshot but rejected each Down at event-create:
+  requested local `(341.5,768)` became `(0,1024)`. An explicit CG location
+  A/B preserved the correct CG point `(341.5,256)` yet AppKit produced
+  `(-1,1025)`. The socket and FIFO were advancing. Fix the CG-to-AppKit
+  construction invariant, not delivery by adding repeats or weakening checks.
+- Process-local game events initialize with local coordinates without the
+  field-51 CGS conversion, attach the validated exact NSWindow, and restore
+  the backing CGEvent's global coordinates/target fields. Validate both
+  coordinate representations, raw deltas and real button identity. The public
+  NSEvent mouse factory alone was rejected: native RightMouseDown carried
+  buttonNumber 0, even when its CGEvent was later changed to button 1.
+  Installed M2 endpoint acceptance: 12 pointer-source clicks at 8 Hz plus
+  12 finger-source clicks at 20 Hz produced all 48 ordered edges, with no
+  event-create drops; redundant releases added no edges. This does not count
+  weapon shots or accept physical Magic Keyboard/touchscreen hardware. Both
+  library slices build, and native ordered/offscreen CGEvent replays pass;
+  this turn did not physically retest the M1.
+- Preserve the optional CS2 fullscreen-canvas identity during input upgrades.
+  Losing it made Host fail to select the game window. Its complete optional
+  hook source is in `ports/cs2/libmachook/`, with a pinned base and all five
+  source hashes. Upgrade Host, broker and optional hook as a verified set;
+  never assume updating the ordinary libmachook also updates CS2.
+- `MacWSHost-2026-12-13-223214.ips` confirms the separate 0x8BADF00D watchdog:
+  a mouse-disconnect observer called `+[GCMouse mice]` inline while the device
+  removal queue waited on main. Always unwind that notification before device
+  enumeration; inactive Scenes do not query mice. The native queue-cycle
+  replay proves this invariant; physical disconnect acceptance is separate.
+- An old-hook diagnostic run still hit GPU `InnocentVictim` and device loss.
+  This input/watchdog change does not establish whole-match GPU stability.
+  Do not infer a futex deadlock from sampled waits alone. See
+  `docs/evidence/game-rapid-clicks-and-mouse-watchdog-20261214.md` for verbatim
+  traces, rejected alternatives, tests, artifacts and acceptance limits.
 
 ### iPadOS 16.5.1 porting facts retained from the 2026-10-06 run
 
@@ -483,6 +884,68 @@ acceptance before making that claim.
   `misc/agx_native_request_probe.m` are diagnostic-only reproduction tools.
   The observer may inline-hook only a disposable one-shot probe; production
   `libmachook` must continue to use the versioned interposition path.
+
+### Source recovery checkpoint (2026-12-13)
+
+The previously local Settings/Substrate, exact WeChat allocator, signing
+verification, daemon build and window-metrics changes are now tracked with
+focused tests. Standalone bindfs/MCM/MIDI tools are diagnostics, and fresh
+application acceptance was not repeated during this source audit. See
+`docs/evidence/source-sync-audit-20261213.md` for scope and validation.
+
+`ports/cs2/moltenvk/` is the complete, hash-verified optional source profile
+for the December 12 source-key runtime: all 13 changed upstream files and
+three shader-control headers against pinned commit `5189f8de`. Use its
+prepare/build entry point on a clean disposable checkout. Historical
+individual patches under `docs/evidence` must not be stacked onto that
+complete profile. The manifest's deployed binary hash records provenance;
+a different SDK, generated Git revision or signature can change the binary.
+This is not additional device/FPS/match acceptance.
+
+### Optional CS2 rendering update (2026-12-14)
+
+The user confirmed rapid clicks work. Keep the installed input route intact.
+The current optional MoltenVK profile has 17 verified paths including the
+CMake cache revision. It preserves the deployed pipeline cache ABI `425a911`.
+Update that value when the shader or serialized cache ABI changes.
+The render encoder must declare the union of stage and write access, partial
+descriptor updates must index the auxiliary size table from the destination
+array element, and presentation completion must keep the image retained
+through the locked swapchain lookup. Run `ports/cs2/moltenvk/replay.py`
+against matching source and library builds.
+
+Runtime-confirmed via `docs/evidence/cs2-render-20261214.md` on iPad14,5.
+The older driver lost its device during offline Dust II. The revised driver
+`da2e2d52…` reached the podium, team selection and the next same-map game at
+9:22 in a single process. Warm Steam and the normal shortcut also reached
+the main menu. No saturated magenta block was found across 44 sampled Host
+images. This is one offline transition. Official matches, other maps, cold
+Steam, brief pink flashes and the cause of the original GPU error remain
+open. Do not generalize three short 35.5–59.7 visible FPS samples into
+a sustained performance claim.
+
+### Held game buttons candidate (2026-12-13)
+
+Input ABI 10 adds exact-window `GameButtons` snapshots (kind 28); the 84-byte
+record and older wire dialects remain unchanged, including ABI 9 relative
+motion. Upgrade Host, broker and the mapped AppInputBridge together. The
+optional CS2 runtime has a separate libmachook image and must be rebuilt with
+the new shared input source/headers while preserving its verified GPU profile.
+An already running game cannot acquire this change from a file replacement.
+
+GCMouse owns real button edges only after confirmed pointer lock. A stationary
+finger long press starts a held primary at 350 ms; an earlier swipe keeps
+camera-only behavior. Pointer/finger contributions are independent. Terminal
+and lifecycle releases use the saved original exact route. Game button edges
+bypass ordinary deferred desktop click tracking and retain held state through
+relative motion. There is no auto-click timer or application allowlist.
+
+704 local tests, both libmachook architectures, arm64 Host/broker and the
+bounded native CGEvent/NSEvent replay passed. Target SSH/ping timed out, so
+physical CS2 continuous-fire acceptance and installed artifacts remain
+pending. Do not describe the candidate as device-accepted until real hold,
+move, release/cancel and visible firing witnesses are recorded. Details:
+`docs/evidence/game-held-buttons-20261213.md`.
 
 ### Non-negotiable agent workflow
 

@@ -1,4 +1,15 @@
 @import CydiaSubstrate;
+// Logos injects <substrate.h> again at the first %c expansion.  Some
+// rootless Theos installations ship that compatibility header alongside the
+// framework module with a different MSImageRef typedef.  The framework is the
+// required runtime dependency inside the macOS chroot, so keep the module and
+// suppress only the redundant generated header body.
+#ifndef __CYDIASUBSTRATE_H__
+#define __CYDIASUBSTRATE_H__ 1
+#endif
+#ifndef SUBSTRATE_H_
+#define SUBSTRATE_H_ 1
+#endif
 @import Darwin;
 @import Foundation;
 @import Metal;
@@ -19,9 +30,12 @@
 #import <mach-o/getsect.h>
 #import <mach-o/loader.h>
 #import <mach/task_info.h>
+#import <mach/vm_map.h>
 #import <ptrauth.h>
 #import "interpose.h"
 #import "utils.h"
+#include "Compatibility/MacWSProcessEnvironment.h"
+#include "Compatibility/MacWSServiceConnection.h"
 
 #import <IOSurface/IOSurfaceRef.h>
 #import <sys/file.h>
@@ -2752,9 +2766,16 @@ static void macws_record_xpc_service_context_if_requested(void) {
 // login-completion bit for MacWS's exact shared synthetic audit session and
 // exact pre-login placeholder identity. A future real loginwindow session, a
 // different audit session, or an already-complete login remains untouched.
+extern CFDictionaryRef CGSSessionCopyCurrentSessionProperties(void);
+extern CFDictionaryRef CGSessionCopyCurrentDictionary(void);
 typedef CFDictionaryRef (*macws_copy_cgsession_fn)(void);
 static macws_copy_cgsession_fn macws_cgsession_private_orig = NULL;
 static macws_copy_cgsession_fn macws_cgsession_public_orig = NULL;
+static const struct mach_header *macws_cgsession_skylight_header = NULL;
+static _Atomic(BOOL) macws_cgsession_callback_validated = NO;
+static void macws_repair_cgsession_provider_table_if_needed(void);
+static BOOL macws_macho_has_uuid(const struct mach_header *header,
+                                 const uint8_t expected[16]);
 
 static BOOL macws_cgsession_is_prelogin_placeholder(CFDictionaryRef session) {
     if (!session || CFGetTypeID(session) != CFDictionaryGetTypeID()) return NO;
@@ -2840,15 +2861,181 @@ static CFDictionaryRef macws_cgsession_complete_login_handoff(
 }
 
 static CFDictionaryRef macws_cgsession_private_compat(void) {
-    return macws_cgsession_complete_login_handoff(
-        macws_cgsession_private_orig
-            ? macws_cgsession_private_orig() : NULL);
+    macws_repair_cgsession_provider_table_if_needed();
+    CFDictionaryRef session = macws_cgsession_private_orig
+        ? macws_cgsession_private_orig() : NULL;
+    if (getenv("MACWS_RUNTIME_DIAGNOSTICS")) {
+        fprintf(stderr,
+                "#### MACWS CGSESSION private original=%p result=%p\n",
+                (void *)macws_cgsession_private_orig, session);
+    }
+    return macws_cgsession_complete_login_handoff(session);
 }
 
 static CFDictionaryRef macws_cgsession_public_compat(void) {
-    return macws_cgsession_complete_login_handoff(
-        macws_cgsession_public_orig
-            ? macws_cgsession_public_orig() : NULL);
+    macws_repair_cgsession_provider_table_if_needed();
+    CFDictionaryRef session = macws_cgsession_public_orig
+        ? macws_cgsession_public_orig() : NULL;
+    return macws_cgsession_complete_login_handoff(session);
+}
+
+DYLD_INTERPOSE(macws_cgsession_private_compat,
+               CGSSessionCopyCurrentSessionProperties)
+DYLD_INTERPOSE(macws_cgsession_public_compat,
+               CGSessionCopyCurrentDictionary)
+
+static const struct mach_header *macws_cgsession_skylight_image(void) {
+    static const uint8_t skyLightVentura134UUID[16] = {
+        0x96, 0x67, 0x6a, 0x53, 0xb1, 0xe0, 0x3d, 0x7e,
+        0xb9, 0x8b, 0xb7, 0x38, 0x73, 0xcd, 0x18, 0x80,
+    };
+    for (uint32_t index = 0; index < _dyld_image_count(); index++) {
+        const struct mach_header *header = _dyld_get_image_header(index);
+        if (header && macws_macho_has_uuid(
+                header, skyLightVentura134UUID))
+            return header;
+    }
+    return NULL;
+}
+
+static uintptr_t macws_cgsession_decode_adrp(uintptr_t pc,
+                                              uint32_t instruction) {
+    uint64_t immediate =
+        (((uint64_t)instruction >> 5) & 0x7ffffu) << 2;
+    immediate |= ((uint64_t)instruction >> 29) & 3u;
+    int64_t signedImmediate = (int64_t)(immediate << 43) >> 43;
+    return (pc & ~(uintptr_t)0xfff) +
+        (uintptr_t)(signedImmediate * 4096);
+}
+
+static void macws_repair_cgsession_provider_table_if_needed(void) {
+    BOOL diagnostics = getenv("MACWS_RUNTIME_DIAGNOSTICS") != NULL;
+    static dispatch_once_t providerOnce;
+    dispatch_once(&providerOnce, ^{
+        const struct mach_header *header =
+            macws_cgsession_skylight_image();
+        if (!header) {
+            if (diagnostics)
+                fprintf(stderr, "#### MACWS CGSESSION reject=no-skylight\n");
+            return;
+        }
+        const uint8_t *provider = (const uint8_t *)header + 0xa0074;
+        const uint32_t *entry = (const uint32_t *)provider;
+        if (entry[0] != 0x1408f6bb || entry[1] != 0x1408f790) {
+            if (diagnostics)
+                fprintf(stderr,
+                        "#### MACWS CGSESSION reject=private-entry "
+                        "words=%08x,%08x\n", entry[0], entry[1]);
+            return;
+        }
+        macws_copy_cgsession_fn signedProvider =
+            (macws_copy_cgsession_fn)ptrauth_sign_unauthenticated(
+                (void *)provider, ptrauth_key_function_pointer, 0);
+        const uint8_t *publicProvider =
+            (const uint8_t *)header + 0x13b660;
+        const uint32_t *publicEntry =
+            (const uint32_t *)publicProvider;
+        // Runtime-confirmed on iPad14,3 / 20F75 with SkyLight UUID
+        // 96676A53: CGSessionCopyCurrentDictionary is the full implementation
+        // at image+0x13b660 with this exact arm64e prologue.  Resolve it from
+        // the identified image rather than through RTLD_DEFAULT, which dyld
+        // interposition intentionally redirects back to our replacement.
+        if (publicEntry[0] != 0xd503237f ||
+            publicEntry[1] != 0xa9be4ff4 ||
+            publicEntry[2] != 0xa9017bfd ||
+            publicEntry[3] != 0x910043fd) {
+            if (diagnostics)
+                fprintf(stderr,
+                        "#### MACWS CGSESSION reject=public-entry "
+                        "words=%08x,%08x,%08x,%08x\n",
+                        publicEntry[0], publicEntry[1],
+                        publicEntry[2], publicEntry[3]);
+            return;
+        }
+        macws_cgsession_skylight_header = header;
+        macws_cgsession_private_orig = signedProvider;
+        macws_cgsession_public_orig = (macws_copy_cgsession_fn)
+            ptrauth_sign_unauthenticated(
+                (void *)publicProvider, ptrauth_key_function_pointer, 0);
+    });
+    if (!macws_cgsession_private_orig ||
+        atomic_load_explicit(&macws_cgsession_callback_validated,
+                             memory_order_acquire))
+        return;
+
+    const struct mach_header *header = macws_cgsession_skylight_header;
+    const uint8_t *provider = (const uint8_t *)header + 0xa0074;
+    const uint32_t *entry = (const uint32_t *)provider;
+
+    int32_t entryImmediate = ((int32_t)(entry[0] << 6)) >> 6;
+    const uint8_t *implementation = provider +
+        ((intptr_t)entryImmediate << 2);
+    const uint32_t *code = (const uint32_t *)implementation;
+    static const uint32_t callbackWindow[] = {
+        0xf9479288, 0xb4000048, 0xf9402d08, 0x90000010,
+        0x91218210, 0xdac123f0, 0xf100011f, 0x9a880208,
+        0xaa1303e0, 0xd63f091f,
+    };
+    if (memcmp(code + 0xec / 4, callbackWindow,
+               sizeof(callbackWindow)) != 0 ||
+        code[0x64 / 4] != 0xd02b04f4) {
+        if (diagnostics)
+            fprintf(stderr,
+                    "#### MACWS CGSESSION reject=callback-window "
+                    "impl=%p word64=%08x words=%08x,%08x,%08x,%08x\n",
+                    implementation, code[0x64 / 4], code[0xec / 4],
+                    code[0xf0 / 4], code[0xf4 / 4], code[0xf8 / 4]);
+        return;
+    }
+
+    uintptr_t tablePointerAddress = macws_cgsession_decode_adrp(
+        (uintptr_t)implementation + 0x64, code[0x64 / 4]);
+    tablePointerAddress +=
+        (((uintptr_t)code[0xec / 4] >> 10) & 0xfffu) * sizeof(void *);
+    void **table = __atomic_load_n(
+        (void ***)tablePointerAddress, __ATOMIC_ACQUIRE);
+    if (!table) {
+        if (diagnostics)
+            fprintf(stderr,
+                    "#### MACWS CGSESSION pending=nil-table address=%p\n",
+                    (void *)tablePointerAddress);
+        return;
+    }
+    void **callbackSlot = table + 0x58 / sizeof(void *);
+    void *oldSignedCallback = __atomic_load_n(
+        callbackSlot, __ATOMIC_ACQUIRE);
+    void *oldCallback = oldSignedCallback
+        ? ptrauth_strip(oldSignedCallback,
+                        ptrauth_key_function_pointer) : NULL;
+    Dl_info callbackImage = {};
+    if (!oldCallback || dladdr(oldCallback, &callbackImage)) {
+        atomic_store_explicit(&macws_cgsession_callback_validated, YES,
+                              memory_order_release);
+        return;
+    }
+
+    uintptr_t fallback = macws_cgsession_decode_adrp(
+        (uintptr_t)implementation + 0xf8, code[0xf8 / 4]);
+    fallback += (code[0xfc / 4] >> 10) & 0xfffu;
+    Dl_info fallbackImage = {};
+    if (!dladdr((void *)fallback, &fallbackImage) ||
+        fallbackImage.dli_fbase != header) {
+        if (diagnostics)
+            fprintf(stderr,
+                    "#### MACWS CGSESSION reject=fallback-image "
+                    "fallback=%p image=%p expected=%p\n",
+                    (void *)fallback, fallbackImage.dli_fbase, header);
+        return;
+    }
+    void *signedFallback = ptrauth_sign_unauthenticated(
+        (void *)fallback, ptrauth_key_function_pointer, 0);
+    __atomic_store_n(callbackSlot, signedFallback, __ATOMIC_RELEASE);
+    atomic_store_explicit(&macws_cgsession_callback_validated, YES,
+                          memory_order_release);
+    fprintf(stderr,
+            "[macws] CGSession repaired incompatible callback "
+            "old=%p fallback=%p SkyLight=96676A53\n",
+            oldCallback, (void *)fallback);
 }
 
 static void macws_install_cgsession_login_handoff_compatibility(void) {
@@ -2859,19 +3046,21 @@ static void macws_install_cgsession_login_handoff_compatibility(void) {
     // than an executable-name list: every real consumer has NSApplication
     // loaded before this constructor, while defaults/cfprefsd do not.
     if (!objc_getClass("NSApplication")) return;
-    void *privateProvider = dlsym(
-        RTLD_DEFAULT, "CGSSessionCopyCurrentSessionProperties");
-    void *publicProvider = dlsym(
-        RTLD_DEFAULT, "CGSessionCopyCurrentDictionary");
-    if (privateProvider) {
-        MSHookFunction(privateProvider,
-                       (void *)macws_cgsession_private_compat,
-                       (void **)&macws_cgsession_private_orig);
-    }
-    if (publicProvider && publicProvider != privateProvider) {
-        MSHookFunction(publicProvider,
-                       (void *)macws_cgsession_public_compat,
-                       (void **)&macws_cgsession_public_orig);
+    macws_repair_cgsession_provider_table_if_needed();
+    if (getenv("MACWS_RUNTIME_DIAGNOSTICS")) {
+        const struct mach_header *header =
+            macws_cgsession_skylight_image();
+        const uint32_t *publicEntry = header
+            ? (const uint32_t *)((const uint8_t *)header + 0x13b660)
+            : NULL;
+        fprintf(stderr, "#### MACWS CGSESSION exact private=%p "
+                "public=%p public-words=%08x,%08x,%08x,%08x\n",
+                (void *)macws_cgsession_private_orig,
+                (void *)macws_cgsession_public_orig,
+                publicEntry ? publicEntry[0] : 0,
+                publicEntry ? publicEntry[1] : 0,
+                publicEntry ? publicEntry[2] : 0,
+                publicEntry ? publicEntry[3] : 0);
     }
 }
 
@@ -6454,6 +6643,8 @@ static BOOL macws_iogpu_callback_diag_enabled(void) {
     return macws_iogpu_error_diag_enabled();
 }
 
+// These helpers run only from opt-in failure observers. Keep their
+// evidence available when only the command-error environment flag is set.
 static void macws_iogpu_dump_bytes(const char *role, const void *pointer,
                                    size_t length) {
     if (!pointer || (uintptr_t)pointer < 0x1000 || length == 0) return;
@@ -6462,13 +6653,26 @@ static void macws_iogpu_dump_bytes(const char *role, const void *pointer,
     // caller's requested 0x360 evidence span and hid the exact reason a large
     // Stray list was reported as length zero.
     if (length > 0x360) length = 0x360;
-    const uint8_t *bytes = pointer;
+    // The error getter can outlive the original storage mapping. Read a
+    // bounded snapshot without dereferencing a stale storage address.
+    uint8_t bytes[0x360];
+    vm_size_t copied = 0;
+    kern_return_t result = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)pointer, (vm_size_t)length,
+        (vm_address_t)bytes, &copied);
+    if (result != KERN_SUCCESS || copied != length) {
+        dprintf(STDERR_FILENO,
+            "#### IOGPU-CALLBACK-BYTES role=%s base=%p unavailable=%#x "
+            "read=%#lx expected=%#zx\n", role, pointer, result,
+            (unsigned long)copied, length);
+        return;
+    }
     for (size_t offset = 0; offset < length; offset += 32) {
         char hex[65] = {0};
         size_t count = length - offset < 32 ? length - offset : 32;
         for (size_t i = 0; i < count; i++)
             snprintf(hex + i * 2, 3, "%02x", bytes[offset + i]);
-        fprintf(stderr,
+        dprintf(STDERR_FILENO,
             "#### IOGPU-CALLBACK-BYTES role=%s base=%p offset=%#zx "
             "bytes=%s\n",
             role, pointer, offset, hex);
@@ -6477,14 +6681,14 @@ static void macws_iogpu_dump_bytes(const char *role, const void *pointer,
 
 static void macws_iogpu_dump_object(const char *role, id object) {
     if (!object) {
-        fprintf(stderr, "#### IOGPU-CALLBACK-OBJECT role=%s object=nil\n",
+        dprintf(STDERR_FILENO, "#### IOGPU-CALLBACK-OBJECT role=%s object=nil\n",
                 role);
         return;
     }
     Class dynamic_class = object_getClass(object);
     size_t instance_size = dynamic_class
         ? class_getInstanceSize(dynamic_class) : 0;
-    fprintf(stderr,
+    dprintf(STDERR_FILENO,
         "#### IOGPU-CALLBACK-OBJECT role=%s object=%p dynamicClass=%s "
         "instanceSize=%#zx\n",
         role, (__bridge void *)object,
@@ -6495,7 +6699,7 @@ static void macws_iogpu_dump_object(const char *role, id object) {
          depth++, cls = class_getSuperclass(cls)) {
         unsigned count = 0;
         Ivar *ivars = class_copyIvarList(cls, &count);
-        fprintf(stderr,
+        dprintf(STDERR_FILENO,
             "#### IOGPU-CALLBACK-CLASS role=%s depth=%u class=%s "
             "ivars=%u\n",
             role, depth, class_getName(cls), count);
@@ -6505,7 +6709,7 @@ static void macws_iogpu_dump_object(const char *role, id object) {
             if (offset >= 0 && (size_t)offset + sizeof(raw) <= instance_size)
                 memcpy(&raw, (const char *)(__bridge void *)object + offset,
                        sizeof(raw));
-            fprintf(stderr,
+            dprintf(STDERR_FILENO,
                 "#### IOGPU-CALLBACK-IVAR role=%s class=%s offset=%#tx "
                 "name=%s type=%s raw64=%#llx\n",
                 role, class_getName(cls), offset,
@@ -6525,7 +6729,7 @@ static void macws_iogpu_dump_command_storage(id command_buffer,
     Ivar storage_ivar = class_getInstanceVariable(
         [command_buffer class], "_storage");
     if (!storage_ivar) {
-        fprintf(stderr,
+        dprintf(STDERR_FILENO,
             "#### IOGPU-CALLBACK-STORAGE role=%s commandBuffer=%p "
             "storageIvar=missing\n",
             role, (__bridge void *)command_buffer);
@@ -6534,7 +6738,7 @@ static void macws_iogpu_dump_command_storage(id command_buffer,
     ptrdiff_t offset = ivar_getOffset(storage_ivar);
     void *storage = *(void **)((char *)(__bridge void *)command_buffer +
                               offset);
-    fprintf(stderr,
+    dprintf(STDERR_FILENO,
         "#### IOGPU-CALLBACK-STORAGE role=%s commandBuffer=%p class=%s "
         "ivarOffset=%#tx storage=%p\n",
         role, (__bridge void *)command_buffer,
@@ -6560,7 +6764,7 @@ static void macws_iogpu_dump_error_user_info(id error) {
     } @catch (NSException *exception) {
         (void)exception;
     }
-    fprintf(stderr,
+    dprintf(STDERR_FILENO,
         "#### IOGPU-CALLBACK-ERROR domain=%s code=%ld userInfo=%p "
         "userInfoClass=%s\n",
         domain ? [domain UTF8String] : "(nil)", (long)code,
@@ -6571,7 +6775,7 @@ static void macws_iogpu_dump_error_user_info(id error) {
         NSArray *keys = [user_info allKeys];
         NSUInteger count = [keys count];
         NSUInteger limit = count < 16 ? count : 16;
-        fprintf(stderr,
+        dprintf(STDERR_FILENO,
             "#### IOGPU-CALLBACK-USERINFO count=%lu limit=%lu\n",
             (unsigned long)count, (unsigned long)limit);
         for (NSUInteger i = 0; i < limit; i++) {
@@ -6582,20 +6786,20 @@ static void macws_iogpu_dump_error_user_info(id error) {
             const char *value_class = value
                 ? class_getName([value class]) : "(nil)";
             if ([value isKindOfClass:[NSNumber class]]) {
-                fprintf(stderr,
+                dprintf(STDERR_FILENO,
                     "#### IOGPU-CALLBACK-USERINFO-ENTRY index=%lu key=%s "
                     "value=%p class=%s uint64=%#llx\n",
                     (unsigned long)i, key_text, (__bridge void *)value,
                     value_class,
                     (unsigned long long)[value unsignedLongLongValue]);
             } else if ([value isKindOfClass:[NSString class]]) {
-                fprintf(stderr,
+                dprintf(STDERR_FILENO,
                     "#### IOGPU-CALLBACK-USERINFO-ENTRY index=%lu key=%s "
                     "value=%p class=%s string=%s\n",
                     (unsigned long)i, key_text, (__bridge void *)value,
                     value_class, [value UTF8String] ?: "(nil)");
             } else if ([value isKindOfClass:[NSData class]]) {
-                fprintf(stderr,
+                dprintf(STDERR_FILENO,
                     "#### IOGPU-CALLBACK-USERINFO-ENTRY index=%lu key=%s "
                     "value=%p class=%s length=%lu\n",
                     (unsigned long)i, key_text, (__bridge void *)value,
@@ -6603,7 +6807,7 @@ static void macws_iogpu_dump_error_user_info(id error) {
                 macws_iogpu_dump_bytes("buffer-error-user-info-data",
                     [value bytes], [value length]);
             } else {
-                fprintf(stderr,
+                dprintf(STDERR_FILENO,
                     "#### IOGPU-CALLBACK-USERINFO-ENTRY index=%lu key=%s "
                     "value=%p class=%s\n",
                     (unsigned long)i, key_text, (__bridge void *)value,
@@ -6615,7 +6819,7 @@ static void macws_iogpu_dump_error_user_info(id error) {
                     NSUInteger encoder_count = [encoder_infos count];
                     NSUInteger encoder_limit = encoder_count < 128
                         ? encoder_count : 128;
-                    fprintf(stderr,
+                    dprintf(STDERR_FILENO,
                         "#### IOGPU-CALLBACK-ENCODER-INFO count=%lu "
                         "limit=%lu\n",
                         (unsigned long)encoder_count,
@@ -6632,7 +6836,7 @@ static void macws_iogpu_dump_error_user_info(id error) {
                         id signposts =
                             [info respondsToSelector:@selector(debugSignposts)]
                             ? [info debugSignposts] : nil;
-                        fprintf(stderr,
+                        dprintf(STDERR_FILENO,
                             "#### IOGPU-CALLBACK-ENCODER-INFO-ENTRY "
                             "index=%lu object=%p class=%s label=%s "
                             "errorState=%ld signposts=%s\n",
@@ -6649,7 +6853,7 @@ static void macws_iogpu_dump_error_user_info(id error) {
             }
         }
     } @catch (NSException *exception) {
-        fprintf(stderr,
+        dprintf(STDERR_FILENO,
             "#### IOGPU-CALLBACK-USERINFO exception=%s\n",
             [[exception description] UTF8String] ?: "(nil)");
     }
@@ -6924,6 +7128,7 @@ static id macws_iogpu_command_buffer_error(id self, SEL selector) {
     static _Atomic unsigned observation_count = 0;
     static _Atomic int dumped_102 = 0;
     static _Atomic int dumped_103 = 0;
+    static _Atomic int dumped_unmapped_103 = 0;
     static _Atomic int dumped_other = 0;
     unsigned observation = atomic_fetch_add(&observation_count, 1) + 1;
     uint64_t fast_submit_serial = macws_fast_latest_agx_submit_serial(
@@ -6946,7 +7151,7 @@ static id macws_iogpu_command_buffer_error(id self, SEL selector) {
     const char *description_text = description
         ? [description UTF8String] : "(nil)";
     if (observation <= 64 || (observation & (observation - 1)) == 0) {
-        fprintf(stderr,
+        dprintf(STDERR_FILENO,
             "#### IOGPU-ERROR-GETTER observation=%u commandBuffer=%p "
             "class=%s submitSerial=%llu fixed=%u domain=%s code=%ld "
             "description=%s\n",
@@ -6970,11 +7175,17 @@ static id macws_iogpu_command_buffer_error(id self, SEL selector) {
     // serial.  Freezing the one-shot ring for submitSerial=0 captured no exact
     // payload and prevented the next, runtime-confirmed mapped 0x103 from being
     // recorded (2026-07-30: observation 1 serial=0, then observation 2
-    // serial=94 fixed=8).  An unmapped observation remains logged above, but it
-    // cannot be the evidence-bearing one-shot: wait for a nonzero serial whose
-    // bytes can be matched and validated.  This changes diagnostics only; the
-    // NSError and command submission are untouched.
-    if (!submit_serial) return error;
+    // serial=94 fixed=8).  Capture storage once on an unmatched 0x103 so its
+    // allocation bounds can explain why the observer missed it. Leave both
+    // rings running for the next exact match.
+    if (!submit_serial) {
+        if (dump_latch == &dumped_103 &&
+            !atomic_exchange_explicit(&dumped_unmapped_103, 1,
+                                      memory_order_relaxed)) {
+            macws_iogpu_dump_command_storage(self, "getter-error-unmatched");
+        }
+        return error;
+    }
     int expected = 0;
     if (atomic_compare_exchange_strong(dump_latch, &expected, 1)) {
         // The command-buffer getter can synthesize an NSError even when the
@@ -7221,7 +7432,8 @@ static void macws_install_iogpu_callback_diagnostics_for_image(
         const struct mach_header *header, intptr_t slide) {
     (void)slide;
     BOOL callback_diagnostics = macws_runtime_diagnostics_enabled() ||
-        macws_iogpu_callback_diag_enabled();
+        macws_iogpu_callback_diag_enabled() ||
+        macws_command_error_diag_enabled();
     BOOL geekbench_memory_compat = macws_is_verified_geekbench_worker();
     if (!callback_diagnostics && !geekbench_memory_compat) return;
     Dl_info image = {0};
@@ -13633,6 +13845,12 @@ static void macws_log_plain_texture_surface_layout(
             // iOS control using this same descriptor produced bpr=896 and a
             // real AGXG13GFamilyTexture.
             fmt4cc = 'l64r'; bpe = 8;
+        }
+        else if (pf == MTLPixelFormatRG32Float) {
+            // The M2 CS2Metal trace allocated a 3,840-byte BGRA8 row for
+            // a 960-pixel RG32Float target. Metal requires a 7,680-byte row.
+            // CoreVideo's two-component float layout preserves both channels.
+            fmt4cc = '2C0f'; bpe = 8;
         }
         else if (pf == 115) { fmt4cc = 'RGhA'; bpe = 8; }
         else if (pf == 125) {
@@ -24286,203 +24504,21 @@ void macws_agxbuffer_install_bytes_pin_swizzle(void) {
 
 const char *metalSimService = "com.apple.metal.simulator";
 
-static const char *macws_settings_extension_endpoint_name(
-    const char *name) {
-    if (!name) return name;
-    const char *program = getprogname();
-    const char *appExtension = getenv("MACWS_APP_EXTENSION");
-    BOOL isSettingsHost = program && !strcmp(program, "System Settings");
-    BOOL isSettingsExtension = appExtension && !strcmp(appExtension, "1");
-    if (!isSettingsHost && !isSettingsExtension) return name;
-
-    static const char extensionKitSuffix[] = ".extensionkit.internal";
-    static const char viewBridgeSuffix[] = ".viewbridge";
-    const char *suffix = NULL;
-    size_t nameLength = strlen(name);
-    size_t suffixLength = sizeof(extensionKitSuffix) - 1;
-    if (nameLength > suffixLength &&
-        !strcmp(name + nameLength - suffixLength, extensionKitSuffix)) {
-        suffix = extensionKitSuffix;
-    } else {
-        suffixLength = sizeof(viewBridgeSuffix) - 1;
-        if (nameLength > suffixLength &&
-            !strcmp(name + nameLength - suffixLength, viewBridgeSuffix))
-            suffix = viewBridgeSuffix;
-    }
-    if (!suffix) return name;
-
-    size_t identifierLength = nameLength - suffixLength;
-    if (identifierLength <= strlen("com.apple.") ||
-        strncmp(name, "com.apple.", strlen("com.apple.")) != 0)
-        return name;
-    for (size_t index = 0; index < identifierLength; index++) {
-        char character = name[index];
-        if (!((character >= 'a' && character <= 'z') ||
-              (character >= 'A' && character <= 'Z') ||
-              (character >= '0' && character <= '9') ||
-              character == '.' || character == '-')) return name;
-    }
-    static __thread char rewritten[512];
-    int length = snprintf(
-        rewritten, sizeof(rewritten),
-        "com.macwsguide.settings-extension-carrier.%.*s%s",
-        (int)identifierLength, name, suffix);
-    return length > 0 && (size_t)length < sizeof(rewritten)
-        ? rewritten : name;
-}
-
-// macOS and iOS publish several identically named bootstrap services with
-// different protocol/data contracts. Runtime-confirmed on iPadOS 16.3:
-// SystemStatus's three original names remain active in user/501, and
-// LaunchServices has the same collision: lsregister runtime-confirmed that a
-// chroot client opened iOS's container csstore, whose Bundle table was empty,
-// instead of a macOS database. Both chroot server listeners (flags=0x1) and
-// clients enter this hook, so isolate their names symmetrically.
-static const char *macws_private_lsd_service_name(const char *name) {
-    if (!name) return name;
-    static const char lsdPrefix[] = "com.apple.lsd.";
-    BOOL isLsdService = !strncmp(name, lsdPrefix, sizeof(lsdPrefix) - 1);
-    BOOL isTranslocation = !strcmp(name, "com.apple.security.translocation");
-    if (!isLsdService && !isTranslocation) return name;
-
-    // Ventura publishes two lsd jobs in different bootstrap domains.  The
-    // system daemon owns the durable store and the session agent owns the
-    // application-facing catalog.  iPadOS gives MacWS only one usable launchd
-    // domain, so preserve that split with two private name families.  The
-    // session agent is the sole client of the system dissemination/encryption
-    // endpoints; ordinary GUI clients always stay on the session family.
-    const char *role = getenv("MACWS_LSD_ROLE");
-    BOOL systemFamily = role && !strcmp(role, "system");
-    const char *suffix = isLsdService
-        ? name + sizeof(lsdPrefix) - 1 : "security.translocation";
-    if (role && !strcmp(role, "session") &&
-        (!strcmp(suffix, "dissemination") || !strcmp(suffix, "encryption")))
-        systemFamily = YES;
-    if (isTranslocation && !systemFamily)
-        return "com.apple.macosbooter.security.translocation";
-
-    static __thread char rewritten[192];
-    int length = snprintf(rewritten, sizeof(rewritten),
-                          systemFamily
-                              ? "com.apple.macosbooter.lsd.system.%s"
-                              : "com.apple.macosbooter.lsd.%s",
-                          suffix);
-    return length > 0 && (size_t)length < sizeof(rewritten)
-        ? rewritten : name;
-}
-
 static const char *macws_private_chroot_service_name(const char *name) {
     if (!name) return name;
-    // RunningBoard names the launchd endpoints from the registered iOS first
-    // image, while Ventura's ExtensionFoundation names them from the real
-    // application-extension record.  `launchctl procinfo` runtime-confirmed
-    // these carrier endpoints in the System Settings host's per-process
-    // bootstrap domain. Translate both peers at the service boundary; the
-    // launchd-managed ports and stock ExtensionKit protocols stay untouched.
-    const char *settingsEndpoint =
-        macws_settings_extension_endpoint_name(name);
-    if (settingsEndpoint != name) return settingsEndpoint;
-    if (!strcmp(name, "com.apple.systemstatus"))
-        return "com.apple.macosbooter.systemstatus";
-    if (!strcmp(name, "com.apple.systemstatus.publisher"))
-        return "com.apple.macosbooter.systemstatus.publisher";
-    if (!strcmp(name, "com.apple.systemstatus.activityattribution"))
-        return "com.apple.macosbooter.systemstatus.activityattribution";
-    if (!strcmp(name, "com.apple.coreservices.launchservicesd"))
-        return "com.apple.macosbooter.coreservices.launchservicesd";
-    if (!strcmp(name, "com.apple.cfprefsd.daemon")) {
-        const char *mobileIdentity =
-            getenv("MACWS_SYNTHETIC_MOBILE_USER");
-        if (geteuid() == 501 && mobileIdentity &&
-            strcmp(mobileIdentity, "1") == 0)
-            return "com.apple.macosbooter.cfprefsd.agent.501";
-        return "com.apple.macosbooter.cfprefsd.daemon";
-    }
-    if (!strcmp(name, "com.apple.cfprefsd.agent")) {
-        const char *mobileIdentity =
-            getenv("MACWS_SYNTHETIC_MOBILE_USER");
-        if (geteuid() == 501 && mobileIdentity &&
-            strcmp(mobileIdentity, "1") == 0)
-            return "com.apple.macosbooter.cfprefsd.agent.501";
-        return "com.apple.macosbooter.cfprefsd.agent";
-    }
-    if (!strcmp(name, "com.apple.audio.AudioComponentRegistrar"))
-        return "com.apple.macosbooter.audio.AudioComponentRegistrar";
-    if (!strcmp(name, "com.apple.iconservices"))
-        return "com.apple.macosbooter.iconservices";
-    if (!strcmp(name, "com.apple.iconservices.store"))
-        return "com.apple.macosbooter.iconservices.store";
-    if (!strcmp(name, "com.apple.pluginkit.pkd"))
-        return "com.apple.macosbooter.pluginkit.pkd";
-    if (!strcmp(name, "com.apple.quicklook.ThumbnailsAgent"))
-        return "com.apple.macosbooter.quicklook.ThumbnailsAgent";
-    if (!strcmp(name, "com.apple.quicklook.ThumbnailsAgent.CacheDelete"))
-        return "com.apple.macosbooter.quicklook.ThumbnailsAgent.CacheDelete";
-    if (!strcmp(name, "com.apple.quicklook"))
-        return "com.apple.macosbooter.quicklook";
-    if (!strcmp(name, "com.apple.quicklookd.xpc"))
-        return "com.apple.macosbooter.quicklookd.xpc";
-    if (!strcmp(name, "com.apple.quicklook.satellite"))
-        return "com.apple.macosbooter.quicklook.satellite";
-    if (!strcmp(name, "com.apple.carboncore.csnameddata"))
-        return "com.apple.macosbooter.carboncore.csnameddata";
-    if (!strcmp(name, "com.apple.CoreServices.coreservicesd"))
-        return "com.apple.macosbooter.CoreServices.coreservicesd";
-    if (!strcmp(name, "com.apple.dock.helper"))
-        return "com.apple.macosbooter.dock.helper";
+    const char *endpoint = MacWSDesktopServiceName(name, getprogname());
+    if (endpoint != name) return endpoint;
+
+    // These Mach names belong to this route only. Early bootstrap clients
+    // still use the corresponding FileCoordination XPC bundles.
     if (!strcmp(name, "com.apple.FileCoordination"))
         return "com.apple.macosbooter.FileCoordination";
     if (!strcmp(name, "com.apple.FileCoordination.kernel.ipc"))
         return "com.apple.macosbooter.FileCoordination.kernel.ipc";
     if (!strcmp(name, "com.apple.ProgressReporting"))
         return "com.apple.macosbooter.ProgressReporting";
-    const char *lsdEndpoint = macws_private_lsd_service_name(name);
-    if (lsdEndpoint != name) return lsdEndpoint;
-    if (!strcmp(name, "com.apple.locationd.desktop.agent"))
-        return "com.apple.macosbooter.locationd.desktop.agent";
-    if (!strcmp(name, "com.apple.locationd.desktop.registration"))
-        return "com.apple.macosbooter.locationd.desktop.registration";
-    if (!strcmp(name, "com.apple.locationd.desktop.spi"))
-        return "com.apple.macosbooter.locationd.desktop.spi";
-    if (!strcmp(name, "com.apple.locationd.desktop.synchronous"))
-        return "com.apple.macosbooter.locationd.desktop.synchronous";
-    if (!strcmp(name, "com.apple.locationd.simulation"))
-        return "com.apple.macosbooter.locationd.simulation";
-    if (!strcmp(name, "com.apple.geod"))
-        return "com.apple.macosbooter.geod";
-    // Mac Catalyst clients and Ventura's UIKitSystem publish the same
-    // FrontBoard workspace Mach service name that iPadOS SpringBoard owns.
-    // Runtime-confirmed on 2026-08-03: an unisolated chroot Maps request went
-    // to SpringBoard, which rejected it with "requested scene creation but is
-    // not a daemon or lacks the entitlement".  Ventura's stock
-    // com.apple.uikitsystemapp.plist identifies UIKitSystem as the owner of
-    // this exact service.  Rewrite both the UIKitSystem listener and chroot
-    // clients symmetrically to the private launchd endpoint; the real
-    // FrontBoard workspace protocol remains unchanged.  RunningBoard is
-    // deliberately *not* isolated: a runtime sample of Maps on 2026-08-03
-    // showed UIApplication waiting in RBSConnection's synchronous handshake,
-    // while Ventura runningboardd repeatedly asserted in
-    // -[RBSEmbeddedAppProcessIdentity _initEmbeddedAppWithBundleID:] when it
-    // inspected the surrounding iOS launchd namespace.  iOS runningboardd
-    // already owns the real process identity; only the scene workspace needs
-    // to cross into Ventura UIKitSystem.
-    if (!strcmp(name, "com.apple.frontboard.systemappservices"))
-        return "com.apple.macosbooter.frontboard.systemappservices";
-    if (!strcmp(name, "com.apple.ViewBridgeAuxiliary"))
-        return "com.apple.macosbooter.ViewBridgeAuxiliary";
-    if (!strcmp(name, "com.apple.extensionkitservice"))
-        return "com.apple.macosbooter.extensionkitservice";
-    if (!strcmp(name, "com.apple.hiservices-xpcservice"))
-        return "com.apple.macosbooter.hiservices-xpcservice";
-    // Ventura TCC's tccd() routes root/system clients to the system-scope
-    // daemon endpoint (RE-confirmed on TCC image UUID
-    // 1238D7CA-719A-36A4-94B1-2F387E6B3BF1).  iPadOS launchd never registers
-    // com.apple.tccd.system; iPadOS's own tccd lives only in user/501.
-    // Map only the system-scope name to the private endpoint owned by the
-    // real Ventura tccd 'system' job — the user-scope name "com.apple.tccd"
-    // stays unmapped so iPadOS keeps its native user daemon and the
-    // framework's stock user->system send fallback is preserved.  See the
-    // identical entry in macws_private_bootstrap_service_name().
+    // Keep the fork's system-scope TCC endpoint alongside the shared
+    // desktop service map; native iOS user tccd remains unmapped.
     if (!strcmp(name, "com.apple.tccd.system"))
         return "com.apple.macosbooter.tccd.system";
     return name;
@@ -24767,6 +24803,16 @@ xpc_connection_t hooked_xpc_connection_create(const char *name, dispatch_queue_t
                  !strcmp(name, "com.apple.ProgressReporting"))) {
         return orig_xpc_connection_create(name, queue);
     }
+    // Mirror the early dyld route. A renamed bundle lookup cannot reach
+    // a Mach-only listener. Keep the original queue and libxpc reply path.
+    const MacWSServiceRoute *route = MacWSDesktopRoute(name);
+    if (route) {
+        if (getenv("MACWS_XPC_DEBUG"))
+            fprintf(stderr, "#### XPC_TRACE service to Mach: '%s' -> '%s'\n",
+                    name, route->listener);
+        return MacWSCreateServiceConnection(
+            route, queue, orig_xpc_connection_create_mach_service);
+    }
     name = macws_private_chroot_service_name(name);
     if (originalName &&
         (getenv("MACWS_XPC_DEBUG") || macws_runtime_diagnostics_enabled())) {
@@ -24777,15 +24823,6 @@ xpc_connection_t hooked_xpc_connection_create(const char *name, dispatch_queue_t
                 name != originalName ? "'" : "");
     }
 
-    // RE-confirmed in Ventura QuickLook's -[QLServerSatellite _connect]: the
-    // legacy generator asks libxpc to activate the bundled service by its
-    // identifier. There is no XPC bundle domain inside the chroot, so connect
-    // to the private launchd Mach service that hosts that same executable and
-    // wire protocol. Preserve the requested queue and all message handling.
-    if (originalName &&
-        !strcmp(originalName, "com.apple.quicklook.satellite")) {
-        return orig_xpc_connection_create_mach_service(name, queue, 0);
-    }
     // Metal's XPCCompilerConnection::setupConnection (RE-confirmed, Metal
     // 22F82 @0x1898ed1ec) asks the bundle-service API for
     // "com.apple.MTLCompilerService".  Registering the bundle at libmachook
@@ -24979,8 +25016,7 @@ __attribute__((constructor)) static void InitMetalHooks() {
     // `defaults write` probe blocked here in
     // macws_install_cgsession_login_handoff_compatibility -> MSHookFunction ->
     // ellekit.stopAllThreads, before defaults entered CFPreferences at all.
-    const char *utility_process = getenv("MACWS_UTILITY_PROCESS");
-    if (utility_process && strcmp(utility_process, "1") == 0) return;
+    if (MacWSIsUtilityProcess()) return;
     macws_record_xpc_service_context_if_requested();
     const char *initialProgram = getprogname();
     if (initialProgram && strcmp(initialProgram, "coreaudiod") == 0) {
@@ -25047,11 +25083,8 @@ __attribute__((constructor)) static void InitMetalHooks() {
     macws_install_catalyst_launch_compatibility();
     macws_install_catalyst_launch_diagnostics();
     macws_install_catalyst_drawable_publisher();
-    const char *shell_env = getenv("VSCODE_RESOLVING_ENVIRONMENT");
-    if (shell_env && strcmp(shell_env, "1") == 0) return;
-    const char *appExtension = getenv("MACWS_APP_EXTENSION");
-    const BOOL isHostedAppExtension =
-        appExtension && strcmp(appExtension, "1") == 0;
+    if (MacWSIsResolvingShellEnvironment()) return;
+    const BOOL isHostedAppExtension = MacWSIsHostedAppExtension();
     MacWSInstallExtensionRuntimeCompatibility();
     if (isHostedAppExtension) {
         // LaunchServices is not a direct dependency of libmachook.  In the
@@ -25139,7 +25172,8 @@ __attribute__((constructor)) static void InitMetalHooks() {
         // a background queue load or hook on NSWindow display time.)
 
         if (macws_runtime_diagnostics_enabled() ||
-            macws_iogpu_callback_diag_enabled()) {
+            macws_iogpu_callback_diag_enabled() ||
+            macws_command_error_diag_enabled()) {
             macws_install_iogpu_callback_diagnostics();
         }
         // A direct executable launch does not carry LaunchServices' normal

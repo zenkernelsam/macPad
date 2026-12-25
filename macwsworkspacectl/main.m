@@ -14,6 +14,18 @@
 #import <sys/un.h>
 
 #import "../include/macws_host_protocol.h"
+#import "MacWSUserCatalog.h"
+#import "MacWSUserSession.h"
+#import "MacWSAddressSpace.h"
+#import "MacWSContentChecks.h"
+#import "MacWSNetworkCheck.h"
+#import "MacWSWebContent.h"
+#import "MacWSImageCheck.h"
+#import "MacWSApplicationCheck.h"
+#import "MacWSApplicationLifecycle.h"
+#import "MacWSRunningApplication.h"
+#import "MacWSServiceCheck.h"
+#import "../include/macws_settings_paths.h"
 
 extern char **environ;
 
@@ -601,232 +613,20 @@ static int CreateNavigationSpace(void) {
 }
 
 static int RegisterSettingsExtensions(BOOL registerRecords) {
-    static NSString *const directoryPath =
-        @"/System/Library/ExtensionKit/Extensions";
-    static NSString *const settingsExtensionPoint =
-        @"com.apple.Settings.extension.ui";
-    BOOL directory = NO;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:directoryPath
-                                               isDirectory:&directory] ||
-        !directory) {
-        fprintf(stderr,
-                "macwsworkspacectl: settings extension directory is "
-                "missing: %s\n", directoryPath.fileSystemRepresentation);
-        return 66;
-    }
-
-    void *launchServices = dlopen(
-        "/System/Library/Frameworks/CoreServices.framework/Versions/A/"
-        "Frameworks/LaunchServices.framework/Versions/A/LaunchServices",
-        RTLD_NOW | RTLD_LOCAL);
-    typedef int32_t (*LSRegisterPluginURL)(CFURLRef);
-    LSRegisterPluginURL registerPluginURL = launchServices
-        ? (LSRegisterPluginURL)dlsym(launchServices,
-                                     "_LSRegisterPluginURL")
-        : NULL;
-    if (!registerPluginURL) {
-        fprintf(stderr,
-                "macwsworkspacectl: LaunchServices plug-in registrar is "
-                "unavailable: %s\n", dlerror() ?: "unknown error");
-        if (launchServices) dlclose(launchServices);
-        return 69;
-    }
-
-    NSError *contentsError = nil;
-    NSArray<NSURL *> *contents = [[NSFileManager defaultManager]
-        contentsOfDirectoryAtURL:[NSURL fileURLWithPath:directoryPath
-                                            isDirectory:YES]
-      includingPropertiesForKeys:@[NSURLIsDirectoryKey]
-                         options:NSDirectoryEnumerationSkipsHiddenFiles
-                           error:&contentsError];
-    if (!contents) {
-        fprintf(stderr,
-                "macwsworkspacectl: cannot enumerate settings extensions: "
-                "%s\n", contentsError.description.UTF8String ?: "unknown");
-        dlclose(launchServices);
+    NSArray *roots = @[
+        [NSURL fileURLWithPath:@MACWS_SETTINGS_SYSTEM_ROOT isDirectory:YES],
+        [NSURL fileURLWithPath:@MACWS_SETTINGS_EMBEDDED_ROOT isDirectory:YES],
+    ];
+    NSError *error = nil;
+    NSArray<NSDictionary *> *candidates = MacWSExtensionCandidates(
+        roots, @MACWS_SETTINGS_POINT, &error);
+    if (!candidates.count) {
+        fprintf(stderr, "macwsworkspacectl: incomplete Settings catalog: %s\n",
+                error.description.UTF8String ?: "no matching extensions");
         return 1;
     }
-    contents = [contents sortedArrayUsingComparator:
-        ^NSComparisonResult(NSURL *left, NSURL *right) {
-            return [left.lastPathComponent localizedStandardCompare:
-                    right.lastPathComponent];
-        }];
 
-    Class recordClass = NSClassFromString(@"LSApplicationExtensionRecord");
-    if (!recordClass) {
-        fprintf(stderr,
-                "macwsworkspacectl: LSApplicationExtensionRecord is "
-                "unavailable\n");
-        dlclose(launchServices);
-        return 69;
-    }
-
-    NSMutableArray<NSDictionary<NSString *, id> *> *candidates =
-        [NSMutableArray array];
-    for (NSURL *url in contents) {
-        @autoreleasepool {
-            NSNumber *isDirectory = nil;
-            [url getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey
-                            error:nil];
-            if (!isDirectory.boolValue ||
-                ![url.pathExtension isEqualToString:@"appex"]) continue;
-
-            NSBundle *bundle = [NSBundle bundleWithURL:url];
-            NSDictionary *extensionAttributes =
-                bundle.infoDictionary[@"EXAppExtensionAttributes"];
-            NSString *extensionPoint =
-                [extensionAttributes isKindOfClass:NSDictionary.class]
-                    ? extensionAttributes[@"EXExtensionPointIdentifier"]
-                    : nil;
-            if (![extensionPoint isEqualToString:settingsExtensionPoint])
-                continue;
-
-            NSString *expectedIdentifier = bundle.bundleIdentifier;
-            if (expectedIdentifier.length == 0) {
-                fprintf(stderr,
-                        "macwsworkspacectl: settings extension has no "
-                        "bundle identifier path=%s\n",
-                        url.path.fileSystemRepresentation);
-                dlclose(launchServices);
-                return 1;
-            }
-
-            if (registerRecords) {
-                int32_t status = registerPluginURL((__bridge CFURLRef)url);
-                if (status != 0) {
-                    fprintf(stderr,
-                            "macwsworkspacectl: stock LaunchServices "
-                            "registration failed status=%d identifier=%s "
-                            "path=%s\n", status,
-                            expectedIdentifier.UTF8String,
-                            url.path.fileSystemRepresentation);
-                    dlclose(launchServices);
-                    return 1;
-                }
-            }
-
-            [candidates addObject:@{
-                @"url": url,
-                @"identifier": expectedIdentifier,
-            }];
-        }
-    }
-
-    // LaunchServices commits plug-in registrations as one database
-    // transaction.  Runtime evidence on the iPad was explicit: registering
-    // AppleIDSettings returned status 0, but an initWithURL:error: performed
-    // before later plug-ins were submitted still returned -10814.  Aborting
-    // there left the catalog with only the first five records and made System
-    // Settings show only Appearance.  Once the remaining URLs were submitted,
-    // the stock enumerator returned all 48 matching records.
-    //
-    // Keep status checking on every stock registration, then validate only
-    // after the complete candidate set has been submitted.  No failure is
-    // accepted as success: every record must still resolve to the exact
-    // platform-1 identifier and URL before services are published.
-    NSUInteger registeredCount = 0;
-    NSUInteger validationAttempts = registerRecords ? 41 : 1;
-    NSString *failedExpected = nil;
-    NSString *failedIdentifier = nil;
-    NSString *failedURL = nil;
-    NSString *failedError = nil;
-    unsigned failedPlatform = 0;
-    for (NSUInteger attempt = 0; attempt < validationAttempts; attempt++) {
-        registeredCount = 0;
-        failedExpected = nil;
-        failedIdentifier = nil;
-        failedURL = nil;
-        failedError = nil;
-        failedPlatform = 0;
-        for (NSDictionary<NSString *, id> *candidate in candidates) {
-            @autoreleasepool {
-                NSURL *url = candidate[@"url"];
-                NSString *expectedIdentifier = candidate[@"identifier"];
-                NSError *recordError = nil;
-                id record = ((id (*)(id, SEL))objc_msgSend)(
-                    (id)recordClass, sel_registerName("alloc"));
-                record = record
-                    ? ((id (*)(id, SEL, id, id *))objc_msgSend)(
-                          record, sel_registerName("initWithURL:error:"),
-                          url, &recordError)
-                    : nil;
-                NSString *identifier = record
-                    ? ((id (*)(id, SEL))objc_msgSend)(
-                          record, sel_registerName("bundleIdentifier"))
-                    : nil;
-                unsigned platform = record
-                    ? ((unsigned (*)(id, SEL))objc_msgSend)(
-                          record, sel_registerName("platform"))
-                    : 0;
-                NSURL *recordURL = record
-                    ? ((id (*)(id, SEL))objc_msgSend)(
-                          record, sel_registerName("URL"))
-                    : nil;
-                BOOL valid =
-                    [identifier isEqualToString:expectedIdentifier] &&
-                    platform == 1 &&
-                    [recordURL.path isEqualToString:url.path];
-                if (!valid) {
-                    failedExpected = expectedIdentifier;
-                    failedIdentifier = identifier;
-                    failedPlatform = platform;
-                    failedURL = recordURL.path;
-                    failedError = recordError.description;
-                    break;
-                }
-                registeredCount++;
-            }
-        }
-        if (registeredCount == candidates.count) break;
-        // Runtime-confirmed via launchservices-reactivation-ab.log on
-        // 2026-08-23: _LSRegisterPluginURL accepted all 48 URLs, while an
-        // immediate LSApplicationExtensionRecord lookup could still return
-        // -10814 midway through the same asynchronous database commit. A
-        // second process one second later verified all 48. Wait on the actual
-        // records here for at most two seconds; success still requires every
-        // exact identifier, platform and URL, so this is not a check bypass.
-        if (attempt + 1 < validationAttempts) usleep(50 * 1000);
-    }
-
-    if (registeredCount != candidates.count) {
-        fprintf(stderr,
-                "macwsworkspacectl: registered settings record failed "
-                "validation expected=%s identifier=%s platform=%u url=%s "
-                "error=%s attempts=%lu\n",
-                failedExpected.UTF8String ?: "<nil>",
-                failedIdentifier.UTF8String ?: "<nil>", failedPlatform,
-                failedURL.UTF8String ?: "<nil>",
-                failedError.UTF8String ?: "none",
-                (unsigned long)validationAttempts);
-        dlclose(launchServices);
-        return 1;
-    }
-    for (NSDictionary<NSString *, id> *candidate in candidates) {
-        NSURL *url = candidate[@"url"];
-        NSString *identifier = candidate[@"identifier"];
-        fprintf(stdout,
-                "settings-extension-%s identifier=%s platform=1 path=%s\n",
-                registerRecords ? "ready" : "verified",
-                identifier.UTF8String, url.path.fileSystemRepresentation);
-    }
-
-    NSUInteger candidateCount = candidates.count;
-    if (candidateCount == 0 || registeredCount != candidateCount) {
-        fprintf(stderr,
-                "macwsworkspacectl: settings extension registration is "
-                "incomplete candidates=%lu registered=%lu\n",
-                (unsigned long)candidateCount,
-                (unsigned long)registeredCount);
-        dlclose(launchServices);
-        return 1;
-    }
-    fprintf(stdout,
-            "settings-extensions-%s candidates=%lu records=%lu\n",
-            registerRecords ? "ready" : "verified",
-            (unsigned long)candidateCount,
-            (unsigned long)registeredCount);
-    dlclose(launchServices);
-    return 0;
+    return CheckExtensionRecords(candidates, "settings", registerRecords, YES);
 }
 
 static int CleanSeedLaunchServicesCatalog(void) {
@@ -893,12 +693,9 @@ static int RepairLaunchServicesCatalog(void) {
 }
 
 static int VerifyLaunchServicesCatalog(void) {
-    // A full `lsregister -f -apps system,local,user` walk takes roughly a
-    // minute on the iPad rootfs.  Verify persistent LaunchServices state
-    // through NSWorkspace's real bundle-ID lookup, so a matching source
-    // fingerprint can reuse it after a cold bootstrap.
-    // This is deliberately not a marker-only shortcut: every essential app
-    // and all Settings panes must still resolve to their exact platform-1 URL.
+    // Live repair needs the record for each installed path. The preferred
+    // launch target can be another registered copy with the same identifier.
+    // Keep the separate platform and URL checks for every Settings pane.
     NSArray<NSString *> *requiredPaths = @[
         @"/System/Applications/Utilities/Terminal.app",
         @"/System/Applications/System Settings.app",
@@ -914,35 +711,35 @@ static int VerifyLaunchServicesCatalog(void) {
         NSURL *url = [NSURL fileURLWithPath:path isDirectory:YES];
         NSBundle *bundle = [NSBundle bundleWithURL:url];
         NSString *expectedIdentifier = bundle.bundleIdentifier;
-        NSURL *recordURL = expectedIdentifier.length
-            ? [NSWorkspace.sharedWorkspace
-                  URLForApplicationWithBundleIdentifier:expectedIdentifier]
-            : nil;
-        BOOL valid = expectedIdentifier.length != 0 &&
-            [recordURL.path isEqualToString:path];
-        if (!valid) {
+        if (!expectedIdentifier.length || !MacWSHasAppRecord(expectedIdentifier, path)) {
             fprintf(stderr,
                     "macwsworkspacectl: application catalog validation "
-                    "failed identifier=%s expectedURL=%s resolvedURL=%s\n",
+                    "failed identifier=%s expectedURL=%s\n",
                     expectedIdentifier.UTF8String ?: "<nil>",
-                    path.UTF8String, recordURL.path.UTF8String ?: "<nil>");
+                    path.UTF8String);
             return 1;
         }
         fprintf(stdout,
                 "application-record-verified identifier=%s path=%s\n",
                 expectedIdentifier.UTF8String,
-                recordURL.path.fileSystemRepresentation);
+                path.fileSystemRepresentation);
     }
     return RegisterSettingsExtensions(NO);
 }
 
 static int OpenApplication(const char *pathBytes) {
     NSString *path = [NSString stringWithUTF8String:pathBytes ?: ""];
+    BOOL user = [path hasPrefix:@MACWS_USER_APP_ROOT];
+    NSString *suffix = user ? path.pathExtension.lowercaseString : path.pathExtension;
     BOOL directory = NO;
     if (path.length == 0 ||
+        ![suffix isEqualToString:@"app"] ||
+        (user && ([path.lastPathComponent hasPrefix:@"."] ||
+                  ![path isEqual:[@MACWS_USER_APP_ROOT stringByAppendingString:path.lastPathComponent]] ||
+                  !MacWSUserBundleMatchesURL(path, [NSURL fileURLWithPath:path isDirectory:YES]))) ||
         ![[NSFileManager defaultManager] fileExistsAtPath:path
                                                isDirectory:&directory] ||
-        !directory || ![path.pathExtension isEqualToString:@"app"]) {
+        !directory) {
         fprintf(stderr,
                 "macwsworkspacectl: application bundle does not exist: %s\n",
                 pathBytes ?: "(null)");
@@ -1315,6 +1112,36 @@ static int InspectUIKitMac(void) {
     return 0;
 }
 
+// Request the same NSWorkspace representation used for document windows.
+// Use a fixed system document and render in memory. A valid catalog entry
+// or a non-nil NSImage can still produce completely empty pixels.
+static int VerifyFileIcon(void) {
+    NSString *path = @"/System/Library/CoreServices/SystemVersion.plist";
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) return 66;
+    NSImage *icon = [NSWorkspace.sharedWorkspace iconForFile:path];
+    CGImageRef image = [icon CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!image || !CGImageGetWidth(image) || !CGImageGetHeight(image)) return 1;
+
+    enum { side = 64 };
+    uint8_t pixels[side * side][4] = {0};
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    if (!space) return 1;
+    CGContextRef context = CGBitmapContextCreate(pixels, side, side, 8, side * 4,
+        space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!context) return 1;
+    CGContextDrawImage(context, CGRectMake(0, 0, side, side), image);
+    CGContextRelease(context);
+    unsigned visible = 0, different = 0;
+    for (unsigned i = 0; i < side * side; ++i) {
+        visible += pixels[i][3] != 0;
+        different += memcmp(pixels[i], pixels[0], 4) != 0;
+    }
+    fprintf(stdout, "file-icon-check visible=%u different=%u total=%u\n",
+            visible, different, side * side);
+    return visible && different ? 0 : 1;
+}
+
 static int WriteFileIcon(const char *pathBytes, const char *outputBytes) {
     NSString *path = [NSString stringWithUTF8String:pathBytes ?: ""];
     NSString *output = [NSString stringWithUTF8String:outputBytes ?: ""];
@@ -1445,6 +1272,60 @@ int main(int argc, const char *argv[]) {
             strcmp(argv[1], "configure-airplay-power") == 0) {
             return ConfigureAirPlayPowerDefaults();
         }
+        if (argc == 2 && !strcmp(argv[1], "verify-file-icon"))
+            return VerifyFileIcon();
+        if (argc == 3 && !strcmp(argv[1], "verify-image-filter"))
+            return MacWSVerifyImageFilter(argv[2]);
+        if (argc == 3 && !strcmp(argv[1], "verify-open-application"))
+            return MacWSVerifyOpenApplication(argv[2]);
+        if (argc == 4 && (!strcmp(argv[1], "verify-reopen-application") ||
+                          !strcmp(argv[1], "verify-native-reopen"))) {
+            // The CLI is not a GUI app. Opt in to the same runtime adapter
+            // explicitly and keep a separate, unmodified native control.
+            if (!strcmp(argv[1], "verify-reopen-application")) {
+                void (*install)(Class) = dlsym(RTLD_DEFAULT, "MacWSInstallWorkspaceReopen");
+                if (!install) return 69;
+                install(object_getClass(NSWorkspace.sharedWorkspace));
+            }
+            return MacWSWithRunningApplication(argv[2], argv[3], ^int(NSURL *url, pid_t pid) {
+                return MacWSCheckOpening(NSWorkspace.sharedWorkspace, url, 10, pid);
+            });
+        }
+        if (argc == 4 && !strcmp(argv[1], "inspect-running-application"))
+            return MacWSInspectRunningApplication(argv[2], argv[3]);
+        if (argc == 2 && !strcmp(argv[1], "verify-network"))
+            return MacWSVerifyNetwork();
+        if (argc == 2 && !strcmp(argv[1], "verify-script-engine"))
+            return MacWSVerifyScriptEngine();
+        if (argc == 2 && !strcmp(argv[1], "verify-html-import"))
+            return MacWSVerifyHTMLImport();
+        if (argc == 2 && !strcmp(argv[1], "verify-probe-loopback"))
+            return MacWSCheckProbeLoopback();
+        if (argc == 2 && !strcmp(argv[1], "verify-probe-service"))
+            return MacWSCheckProbeService();
+        if (argc == 3 && !strcmp(argv[2], "appkit")) {
+            if (!strcmp(argv[1], "verify-probe-service"))
+                return MacWSAppKitProbe("service-app", MacWSCheckProbeService);
+            if (!strcmp(argv[1], "verify-probe-loopback"))
+                return MacWSAppKitProbe("loopback-app", MacWSCheckProbeLoopback);
+            if (!strcmp(argv[1], "verify-html-import"))
+                return MacWSAppKitProbe("html-app", MacWSVerifyHTMLImport);
+        }
+        if (argc == 2 && (!strcmp(argv[1], "verify-web-content") ||
+                          !strcmp(argv[1], "verify-web-network")))
+            return MacWSVerifyWebContent(!strcmp(argv[1], "verify-web-network"));
+        if (argc == 3 && (!strcmp(argv[1], "verify-web-content") ||
+                          !strcmp(argv[1], "verify-web-network")) &&
+            (!strcmp(argv[2], "appkit") || !strcmp(argv[2], "window")))
+            return MacWSVerifyWebApplication(!strcmp(argv[1], "verify-web-network"),
+                                            !strcmp(argv[2], "window"));
+        if (argc == 2 && !strcmp(argv[1], "inspect-address-space"))
+            return MacWSInspectAddressSpace();
+        if (argc == 2 && !strcmp(argv[1], "verify-user-session"))
+            return MacWSVerifyUserSession();
+        if (argc == 3 && (!strcmp(argv[1], "verify-user-application") ||
+                          !strcmp(argv[1], "register-user-application")))
+            return MacWSUserCatalog(@(argv[2]), !strcmp(argv[1], "register-user-application"));
         if (argc == 4 && strcmp(argv[1], "resolve-document") == 0)
             return ResolveDocumentApplication(argv[2], argv[3]);
         if (argc >= 2 && strcmp(argv[1], "set-wallpaper") == 0) {
@@ -1524,12 +1405,21 @@ int main(int argc, const char *argv[]) {
                 "ensure-navigation-spaces | create-space | "
                 "repair-launchservices-catalog | "
                 "register-settings-extensions | "
+                "verify-file-icon | verify-image-filter 2|8|16 | "
+                "verify-script-engine | verify-html-import [appkit] | "
+                "verify-probe-loopback [appkit] | verify-probe-service [appkit] | "
+                "verify-network | verify-web-content [appkit|window] | verify-web-network [appkit|window] | "
+                "inspect-address-space | verify-user-session | verify-user-application PATH | register-user-application PATH | "
                 "verify-launchservices-catalog | "
                 "shared-file-list-ready | "
                 "shared-file-list-inspect | "
                 "bookmark-path-inspect | "
                 "configure-airplay-power | "
                 "open-application /absolute/App.app | "
+                "verify-open-application /absolute/App.app | "
+                "inspect-running-application /absolute/App.app PID | "
+                "verify-native-reopen /absolute/App.app PID | "
+                "verify-reopen-application /absolute/App.app PID | "
                 "session-status | activate-process PID | list-windows PID | "
                 "reopen-process PID | inspect-appkit-reopen | "
                 "inspect-uikitmac | file-icon PATH OUTPUT.png | "

@@ -1,3 +1,4 @@
+#include "macws_game_buttons.h"
 #import "MacWSMetalView.h"
 
 #import <Metal/Metal.h>
@@ -295,6 +296,9 @@ static CGPoint MacWSInputPointInPresentationSpace(
 
 @interface MacWSMetalView ()
 - (void)refreshGamePointerDevice;
+- (void)setGameButtons:(uint32_t)buttons source:(MacWSInputSource)source timestamp:(NSTimeInterval)timestamp;
+- (void)releaseAllGameButtons;
+- (void)detachGamePointerDevice;
 - (void)gamePointerDeviceChanged:(NSNotification *)notification;
 - (BOOL)gamePointerCaptureReady;
 - (void)currentInputFrameWidth:(uint32_t *)widthOut
@@ -423,6 +427,9 @@ static CGPoint MacWSInputPointInPresentationSpace(
     double _gamePointerResidualX;
     double _gamePointerResidualY;
     uint64_t _gamePointerMotionCount;
+    MacWSGameButtonLedger _gameButtons;
+    MacWSGamePointerContacts _gamePointerContacts;
+    MacWSInputRecord _gameButtonRoute;
     BOOL _pencilHoverActive;
     UITouch *_pencilTouch;
     CGPoint _pencilTouchStartPoint;
@@ -897,9 +904,10 @@ static CGPoint MacWSInputPointInPresentationSpace(
 }
 
 - (void)dealloc {
+    [self releaseAllGameButtons];
     if (@available(iOS 14.0, *)) {
         if (MacWSGamePointerOwner == self) {
-            _gamePointerMouse.mouseInput.mouseMovedHandler = nil;
+            [self detachGamePointerDevice];
             MacWSGamePointerOwner = nil;
         }
     }
@@ -1657,8 +1665,16 @@ static CGPoint MacWSInputPointInPresentationSpace(
     [self setNeedsDisplay];
 }
 
+- (void)setTargetWindowID:(uint32_t)targetWindowID {
+    if (_targetWindowID == targetWindowID) return;
+    [self releaseAllGameButtons];
+    _targetWindowID = targetWindowID;
+    [self refreshGamePointerDevice];
+}
+
 - (void)setTargetPID:(int32_t)targetPID {
     if (_targetPID == targetPID) return;
+    [self releaseAllGameButtons];
     [self cancelSceneResizeFollowingTargetWindow];
     int32_t previousTargetPID = _targetPID;
     _lastKeyboardFrameWidth = 0;
@@ -2249,6 +2265,7 @@ static CGPoint MacWSInputPointInPresentationSpace(
 }
 
 - (void)geometryDidChange {
+    [self releaseAllGameButtons];
     // Geometry changes invalidate the view-to-surface transform immediately;
     // do not leave an old down/scroll sequence alive across rotation or a
     // Stage Manager resize.
@@ -2268,7 +2285,7 @@ static CGPoint MacWSInputPointInPresentationSpace(
                                flags:MacWSInputFlagScrollCancelled
                            timestamp:CACurrentMediaTime()];
     }
-    if (_trackpadTouch && _trackpadButtonDown) {
+    if (_inputMode != MacWSHostInputModeGame && _trackpadTouch && _trackpadButtonDown) {
         [self emitKind:MacWSInputKindTouchCancel framePoint:_trackpadCursor
              pressure:0 contactID:(uint32_t)_trackpadTouch.hash
              timestamp:CACurrentMediaTime()];
@@ -2298,6 +2315,7 @@ static CGPoint MacWSInputPointInPresentationSpace(
 
 - (void)setMacWSInputEnabled:(BOOL)enabled reason:(NSString *)reason {
     if (!enabled && _macWSInputEnabled) {
+        [self releaseAllGameButtons];
         if (_directTouch && MacWSHostTouchDiagnosticsEnabled()) {
             MacWSLog(@"direct-touch lifecycle=input-disabled window=%u contact=%u state=%u reason=%@",
                 self.targetWindowID, (uint32_t)_directTouch.hash,
@@ -2313,7 +2331,7 @@ static CGPoint MacWSInputPointInPresentationSpace(
                                    flags:MacWSInputFlagScrollCancelled
                                timestamp:CACurrentMediaTime()];
         }
-        if (_trackpadTouch && _trackpadButtonDown) {
+        if (_inputMode != MacWSHostInputModeGame && _trackpadTouch && _trackpadButtonDown) {
             [self emitKind:MacWSInputKindTouchCancel framePoint:_trackpadCursor
                  pressure:0 contactID:(uint32_t)_trackpadTouch.hash
                  timestamp:CACurrentMediaTime()];
@@ -2345,6 +2363,7 @@ static CGPoint MacWSInputPointInPresentationSpace(
     if (inputMode != MacWSHostInputModeDirect &&
         inputMode != MacWSHostInputModeTrackpad &&
         inputMode != MacWSHostInputModeGame) return;
+    if (_inputMode == inputMode) return;
     if (_inputMode == MacWSHostInputModeDirect && _directTouch &&
         _directTouchState == MacWSDirectTouchStateDragging) {
         [self emitKind:MacWSInputKindTouchCancel touch:_directTouch
@@ -2356,13 +2375,13 @@ static CGPoint MacWSInputPointInPresentationSpace(
                                flags:MacWSInputFlagScrollCancelled
                            timestamp:CACurrentMediaTime()];
     }
-    if ((_inputMode == MacWSHostInputModeTrackpad ||
-         _inputMode == MacWSHostInputModeGame) && _trackpadTouch &&
+    if (_inputMode == MacWSHostInputModeTrackpad && _trackpadTouch &&
         _trackpadButtonDown) {
         [self emitKind:MacWSInputKindTouchCancel framePoint:_trackpadCursor
              pressure:0 contactID:(uint32_t)_trackpadTouch.hash
              timestamp:CACurrentMediaTime()];
     }
+    [self releaseAllGameButtons];
     _inputMode = inputMode;
     _trackpadTouch = nil;
     _trackpadButtonDown = NO;
@@ -2383,6 +2402,7 @@ static CGPoint MacWSInputPointInPresentationSpace(
 
 - (void)setGamePointerLockActive:(BOOL)gamePointerLockActive {
     if (_gamePointerLockActive == gamePointerLockActive) return;
+    if (!gamePointerLockActive) [self releaseAllGameButtons];
     _gamePointerLockActive = gamePointerLockActive;
     _gamePointerResidualX = 0.0;
     _gamePointerResidualY = 0.0;
@@ -2458,6 +2478,74 @@ static CGPoint MacWSInputPointInPresentationSpace(
     return YES;
 }
 
+- (void)setGameButtons:(uint32_t)buttons
+                source:(MacWSInputSource)source
+             timestamp:(NSTimeInterval)timestamp {
+    uint32_t previous = MacWSGameButtons(&_gameButtons);
+    int32_t pid = 0;
+    uint32_t windowID = 0;
+    BOOL exact = [self gamePointerTargetPID:&pid windowID:&windowID];
+    if (previous && (!exact || pid != _gameButtonRoute.targetPID ||
+        windowID != MacWSInputWindowIDForScene(_gameButtonRoute.sceneID))) {
+        [self releaseAllGameButtons];
+        previous = 0;
+    }
+    if (buttons && (self.inputMode != MacWSHostInputModeGame ||
+        !self.isMacWSInputEnabled || !exact)) return;
+    if (!previous && buttons) {
+        uint32_t width = [self currentFrameWidth];
+        uint32_t height = [self currentFrameHeight];
+        if (!width || !height) return;
+        _gameButtonRoute = (MacWSInputRecord){
+            .magic = MACWS_INPUT_MAGIC,
+            .version = MacWSInputWireVersionForKind(MacWSInputKindGameButtons),
+            .kind = MacWSInputKindGameButtons,
+            .sceneID = MacWSInputSceneForWindow(windowID, 0),
+            .x = width * 0.5f, .y = height * 0.5f,
+            .frameWidth = width, .frameHeight = height,
+            .targetPID = pid, .contactID = 0x47414d45u, // "GAME"
+        };
+    }
+    uint32_t next = MacWSGameButtonsUpdate(&_gameButtons, source, buttons);
+    if (next == previous) return;
+    MacWSInputRecord record = _gameButtonRoute;
+    record.buttons = next;
+    record.source = source;
+    record.timestamp = timestamp;
+    record.sampleSequence = ++_inputSampleSequence;
+    [self.statusDelegate metalView:self emittedInput:record];
+    if (MacWSHostGamePointerDiagnosticsEnabled())
+        MacWSLog(@"game-buttons pid=%d window=%u source=%u previous=%u next=%u sample=%u",
+            record.targetPID, MacWSInputWindowIDForScene(record.sceneID),
+            source, previous, next, record.sampleSequence);
+    if (!next) _gameButtonRoute = (MacWSInputRecord){0};
+}
+
+- (void)releaseAllGameButtons {
+    if (MacWSGameButtons(&_gameButtons)) {
+        // Balance the original exact route even after input/geometry changes.
+        MacWSInputRecord record = _gameButtonRoute;
+        record.buttons = 0;
+        record.timestamp = CACurrentMediaTime();
+        record.source = MacWSInputSourceIndirectPointer;
+        record.sampleSequence = ++_inputSampleSequence;
+        [self.statusDelegate metalView:self emittedInput:record];
+    }
+    _gameButtons = (MacWSGameButtonLedger){0};
+    _gamePointerContacts = (MacWSGamePointerContacts){0};
+    _gameButtonRoute = (MacWSInputRecord){0};
+}
+
+- (void)detachGamePointerDevice {
+    _gamePointerContacts = (MacWSGamePointerContacts){0};
+    _gamePointerMouse.mouseInput.mouseMovedHandler = nil;
+    _gamePointerMouse.mouseInput.leftButton.pressedChangedHandler = nil;
+    _gamePointerMouse.mouseInput.rightButton.pressedChangedHandler = nil;
+    [self setGameButtons:0 source:MacWSInputSourceIndirectPointer
+              timestamp:CACurrentMediaTime()];
+    _gamePointerMouse = nil;
+}
+
 - (void)refreshGamePointerDevice {
     if (!NSThread.isMainThread) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2471,10 +2559,14 @@ static CGPoint MacWSInputPointInPresentationSpace(
         BOOL shouldCapture = self.inputMode == MacWSHostInputModeGame &&
             self.isGamePointerLockActive && self.isMacWSInputEnabled &&
             [self gamePointerTargetPID:&targetPID windowID:&windowID];
-        GCMouse *mouse = GCMouse.current ?: GCMouse.mice.firstObject;
+        // Do not enter GameController's device queue for inactive/background
+        // scenes. A disconnect notification can be posted while the manager
+        // still owns its device lock (see the 2026-12-13 watchdog report).
+        GCMouse *mouse = shouldCapture
+            ? (GCMouse.current ?: GCMouse.mice.firstObject) : nil;
         if (!shouldCapture || !mouse.mouseInput) {
             if (MacWSGamePointerOwner == self) {
-                _gamePointerMouse.mouseInput.mouseMovedHandler = nil;
+                [self detachGamePointerDevice];
                 MacWSGamePointerOwner = nil;
             }
             _gamePointerMouse = nil;
@@ -2491,14 +2583,13 @@ static CGPoint MacWSInputPointInPresentationSpace(
         MacWSMetalView *previousOwner = MacWSGamePointerOwner;
         if (previousOwner != self) {
             if (previousOwner) {
-                previousOwner->_gamePointerMouse.mouseInput.mouseMovedHandler = nil;
-                previousOwner->_gamePointerMouse = nil;
+                [previousOwner detachGamePointerDevice];
             }
             MacWSGamePointerOwner = self;
         }
         if (_gamePointerMouse == mouse && mouse.mouseInput.mouseMovedHandler)
             return;
-        _gamePointerMouse.mouseInput.mouseMovedHandler = nil;
+        [self detachGamePointerDevice];
         _gamePointerMouse = mouse;
         mouse.handlerQueue = dispatch_get_main_queue();
         __weak MacWSMetalView *weakSelf = self;
@@ -2543,6 +2634,28 @@ static CGPoint MacWSInputPointInPresentationSpace(
                                      contactID:0x4d4f5553u // "MOUS"
                                      timestamp:CACurrentMediaTime()];
         };
+        mouse.mouseInput.leftButton.pressedChangedHandler =
+            ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+                (void)value;
+                MacWSMetalView *view = weakSelf;
+                if (!view || ![view gamePointerCaptureReady] ||
+                    button != view->_gamePointerMouse.mouseInput.leftButton) return;
+                uint32_t mask = view->_gameButtons.pointer;
+                mask = pressed ? mask | 1u : mask & ~1u;
+                [view setGameButtons:mask source:MacWSInputSourceIndirectPointer
+                          timestamp:CACurrentMediaTime()];
+            };
+        mouse.mouseInput.rightButton.pressedChangedHandler =
+            ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+                (void)value;
+                MacWSMetalView *view = weakSelf;
+                if (!view || ![view gamePointerCaptureReady] ||
+                    button != view->_gamePointerMouse.mouseInput.rightButton) return;
+                uint32_t mask = view->_gameButtons.pointer;
+                mask = pressed ? mask | 2u : mask & ~2u;
+                [view setGameButtons:mask source:MacWSInputSourceIndirectPointer
+                          timestamp:CACurrentMediaTime()];
+            };
         MacWSLog(@"game-pointer-device bound=YES pid=%d window=%u vendor=%@",
             targetPID, windowID, mouse.vendorName ?: @"unknown");
     }
@@ -2550,7 +2663,15 @@ static CGPoint MacWSInputPointInPresentationSpace(
 
 - (void)gamePointerDeviceChanged:(NSNotification *)notification {
     (void)notification;
-    [self refreshGamePointerDevice];
+    // Runtime-confirmed: the disconnect notification ran on main while the
+    // GameController device queue was removing the same device. Querying
+    // +mice inline waited on that queue and triggered the scene watchdog.
+    // Unwind the manager's notification before querying any device state,
+    // even when this callback already runs on the main thread.
+    __weak MacWSMetalView *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf refreshGamePointerDevice];
+    });
 }
 
 - (BOOL)gamePointerCaptureReady {
@@ -2559,6 +2680,7 @@ static CGPoint MacWSInputPointInPresentationSpace(
     return self.inputMode == MacWSHostInputModeGame &&
         self.isGamePointerLockActive && MacWSGamePointerOwner == self &&
         _gamePointerMouse.mouseInput.mouseMovedHandler != nil &&
+        _gamePointerMouse.mouseInput.leftButton.pressedChangedHandler != nil &&
         [self gamePointerTargetPID:&targetPID windowID:&windowID];
 }
 
@@ -4681,6 +4803,19 @@ static CGPoint MacWSInputPointInPresentationSpace(
                 [weakClient releaseFrame:frame];
         }];
     }
+    __weak typeof(self) recoveryView = self;
+    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        NSError *error = completed.error;
+        if (![error.domain isEqualToString:MTLCommandBufferErrorDomain] ||
+            error.code != MTLCommandBufferErrorAccessRevoked) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MacWSMetalView *view = recoveryView;
+            if (!view) return;
+            [view suspendStream];
+            [view.statusDelegate metalView:view
+                requiresProcessRestartAfterError:error];
+        });
+    }];
     [commandBuffer commit];
     if (directSurface) {
         // The direct dimensions are stable for thousands of frames. Avoid
@@ -5596,6 +5731,12 @@ static CGPoint MacWSInputPointInPresentationSpace(
             record->sceneID = MacWSInputSceneForWindow(
                 diagnosticWindowID, modifiers);
             record->flags |= MacWSInputFlagGlobalSystemSurface;
+            if (record->kind == MacWSInputKindTap &&
+                record->source == MacWSInputSourceFinger &&
+                self.inputMode == MacWSHostInputModeDirect &&
+                !_fullscreenGlobalPointerRouteActive && !fullscreenDirectVisual &&
+                !self.isGamePointerLockActive && !_threeFingerSystemGestureActive)
+                record->flags |= MacWSInputFlagDirectTouchTap;
             if ((record->kind == MacWSInputKindTouchDown ||
                  record->kind == MacWSInputKindTouchUp ||
                  record->kind == MacWSInputKindTouchCancel) &&
@@ -6296,6 +6437,17 @@ static CGPoint MacWSInputPointInPresentationSpace(
     [self restoreHardwareKeyboardFocusWithReason:@"pointer-down"];
     UITouch *touch = touches.anyObject;
     BOOL pointerTouch = touch.type == UITouchTypeIndirectPointer;
+    if (pointerTouch && self.inputMode == MacWSHostInputModeGame) {
+        if (![self gamePointerCaptureReady]) {
+            uint32_t raw = (uint32_t)event.buttonMask & 3u;
+            uint32_t mask = MacWSGamePointerBegin(&_gamePointerContacts,
+                (uint64_t)(uintptr_t)(__bridge void *)touch, raw);
+            [self setGameButtons:mask source:MacWSInputSourceIndirectPointer
+                      timestamp:touch.timestamp];
+        }
+        [super touchesBegan:touches withEvent:event];
+        return;
+    }
     if (touch.type == UITouchTypePencil) {
         _pencilTouch = touch;
         _pencilHoverActive = NO;
@@ -6426,15 +6578,20 @@ static CGPoint MacWSInputPointInPresentationSpace(
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
                        dispatch_get_main_queue(), ^{
             if (self->_trackpadTouch == touch &&
-                self.inputMode != MacWSHostInputModeGame &&
+                self.isMacWSInputEnabled &&
                 self->_trackpadTravel < 6.0 &&
                 !self->_trackpadHadMultipleTouches &&
                 !self->_trackpadButtonDown) {
                 self->_trackpadButtonDown = YES;
                 [self setTrackpadPointerPressed:YES animated:YES];
+                if (self.inputMode == MacWSHostInputModeGame) {
+                    [self setGameButtons:1 source:MacWSInputSourceFinger
+                              timestamp:CACurrentMediaTime()];
+                } else {
                 [self emitKind:MacWSInputKindTouchDown
                      framePoint:self->_trackpadCursor pressure:1.0f
                       contactID:contactID timestamp:CACurrentMediaTime()];
+                }
             }
         });
     } else if (event.allTouches.count > 1) {
@@ -6446,6 +6603,10 @@ static CGPoint MacWSInputPointInPresentationSpace(
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     UITouch *touch = touches.anyObject;
     BOOL pointerTouch = touch.type == UITouchTypeIndirectPointer;
+    if (pointerTouch && self.inputMode == MacWSHostInputModeGame) {
+        [super touchesMoved:touches withEvent:event];
+        return;
+    }
     if (_pencilTouch && [touches containsObject:_pencilTouch]) {
         CGPoint point = [_pencilTouch preciseLocationInView:self];
         _pencilTouchTravel = MAX(_pencilTouchTravel,
@@ -6675,6 +6836,19 @@ static CGPoint MacWSInputPointInPresentationSpace(
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     UITouch *touch = touches.anyObject;
     BOOL pointerTouch = touch.type == UITouchTypeIndirectPointer;
+    if (pointerTouch && self.inputMode == MacWSHostInputModeGame) {
+        if (![self gamePointerCaptureReady]) {
+            uint32_t mask = _gamePointerContacts.buttons;
+            for (UITouch *ended in touches) {
+                mask = MacWSGamePointerEnd(&_gamePointerContacts,
+                    (uint64_t)(uintptr_t)(__bridge void *)ended);
+            }
+            [self setGameButtons:mask source:MacWSInputSourceIndirectPointer
+                      timestamp:touch.timestamp];
+        }
+        [super touchesEnded:touches withEvent:event];
+        return;
+    }
     if (_pencilTouch && [touches containsObject:_pencilTouch]) {
         CGPoint point = [_pencilTouch preciseLocationInView:self];
         _pencilTouchTravel = MAX(_pencilTouchTravel,
@@ -6901,19 +7075,32 @@ static CGPoint MacWSInputPointInPresentationSpace(
         if (event.allTouches.count <= touches.count)
             _directGestureBlocked = NO;
     } else if (_trackpadTouch && [touches containsObject:_trackpadTouch]) {
+        BOOL gameHold = self.inputMode == MacWSHostInputModeGame &&
+            _trackpadButtonDown;
+        if (gameHold) [self setGameButtons:0 source:MacWSInputSourceFinger
+                                timestamp:touch.timestamp];
         MacWSInputKind kind = _trackpadButtonDown ? MacWSInputKindTouchUp
             : MacWSInputKindTap;
-        if (_trackpadButtonDown ||
+        BOOL gamePointerAlreadyHeld = self.inputMode == MacWSHostInputModeGame &&
+            (_gameButtons.pointer & 1u) != 0;
+        if (!gameHold && !gamePointerAlreadyHeld && (_trackpadButtonDown ||
             (!_trackpadHadMultipleTouches && _trackpadTravel < 10.0 &&
-             touch.timestamp - _trackpadBeganAt < 0.40)) {
+             touch.timestamp - _trackpadBeganAt < 0.40))) {
             CGPoint clickPoint = _trackpadCursor;
             if (self.inputMode == MacWSHostInputModeGame) {
                 clickPoint = CGPointMake([self currentFrameWidth] * 0.5,
                                          [self currentFrameHeight] * 0.5);
             }
-            [self emitKind:kind framePoint:clickPoint pressure:0
-                  contactID:(uint32_t)_trackpadTouch.hash
-                   timestamp:touch.timestamp];
+            if (self.inputMode == MacWSHostInputModeGame) {
+                [self setGameButtons:1 source:MacWSInputSourceFinger
+                          timestamp:_trackpadBeganAt];
+                [self setGameButtons:0 source:MacWSInputSourceFinger
+                          timestamp:touch.timestamp];
+            } else {
+                [self emitKind:kind framePoint:clickPoint pressure:0
+                      contactID:(uint32_t)_trackpadTouch.hash
+                       timestamp:touch.timestamp];
+            }
         }
         _trackpadTouch = nil;
         _trackpadButtonDown = NO;
@@ -6927,6 +7114,19 @@ static CGPoint MacWSInputPointInPresentationSpace(
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     UITouch *touch = touches.anyObject;
     BOOL pointerTouch = touch.type == UITouchTypeIndirectPointer;
+    if (pointerTouch && self.inputMode == MacWSHostInputModeGame) {
+        if (![self gamePointerCaptureReady]) {
+            uint32_t mask = _gamePointerContacts.buttons;
+            for (UITouch *ended in touches) {
+                mask = MacWSGamePointerEnd(&_gamePointerContacts,
+                    (uint64_t)(uintptr_t)(__bridge void *)ended);
+            }
+            [self setGameButtons:mask source:MacWSInputSourceIndirectPointer
+                      timestamp:touch.timestamp];
+        }
+        [super touchesCancelled:touches withEvent:event];
+        return;
+    }
     if (_pencilTouch && [touches containsObject:_pencilTouch]) {
         [self emitKind:MacWSInputKindTouchCancel touch:_pencilTouch
                  point:[_pencilTouch preciseLocationInView:self]];
@@ -6977,7 +7177,10 @@ static CGPoint MacWSInputPointInPresentationSpace(
         if (event.allTouches.count <= touches.count)
             _directGestureBlocked = NO;
     } else if (_trackpadTouch && [touches containsObject:_trackpadTouch]) {
-        if (_trackpadButtonDown) {
+        if (self.inputMode == MacWSHostInputModeGame) {
+            [self setGameButtons:0 source:MacWSInputSourceFinger
+                      timestamp:touch.timestamp];
+        } else if (_trackpadButtonDown) {
             [self emitKind:MacWSInputKindTouchCancel framePoint:_trackpadCursor
                  pressure:0 contactID:(uint32_t)_trackpadTouch.hash
                  timestamp:touch.timestamp];

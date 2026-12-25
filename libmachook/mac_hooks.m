@@ -18,6 +18,9 @@
 #import <stdarg.h>
 #import "interpose.h"
 #import "utils.h"
+#include "Compatibility/MacWSProcessEnvironment.h"
+#include "Compatibility/MacWSServiceConnection.h"
+#include "Compatibility/MacWSLoginIdentity.h"
 #import <sys/mman.h>
 #import <sys/stat.h>
 #import <fcntl.h>
@@ -48,6 +51,8 @@
 #include "macws_iosurface_layout_abi.h"
 #include "macws_nocopy_abi.h"
 #include "MacWSLoaderObservation.h"
+#include "MacWSSenderObservation.h"
+#include "Compatibility/MacWSWeChatPageAllocator.h"
 
 // These macOS code-signing entry points are present in the iPadOS shared
 // cache and used by Ventura's CoreLocationAgent, but the iPhoneOS SDK omits
@@ -418,6 +423,19 @@ static bool macws_agx_opcode_zero_compat_enabled(void) {
         const char *setting = getenv("MACWS_AGX_OPCODE_ZERO_COMPAT");
         value = setting != NULL && setting[0] != '\0' &&
             strcmp(setting, "0") != 0;
+        atomic_store_explicit(&cached, value, memory_order_release);
+    }
+    return value != 0;
+}
+
+static bool macws_cs2_trailerless_compute_enabled(void) {
+    static _Atomic int cached = -1;
+    int value = atomic_load_explicit(&cached, memory_order_acquire);
+    if (value < 0) {
+        const char *program = getprogname();
+        const char *setting = getenv("MACWS_CS2_KCMD_CAPTURE_AB");
+        value = program && strcmp(program, "cs2") == 0 &&
+            setting && strcmp(setting, "1") == 0;
         atomic_store_explicit(&cached, value, memory_order_release);
     }
     return value != 0;
@@ -1728,15 +1746,26 @@ typedef struct {
     uint32_t  wrapperSig0, wrapperSig1, wrapperSig2, wrapperSig3;
     uint32_t  fbSwapIdOffset;
     uint32_t  inStructSwapIdOffset;
+    // LC_UUID of the exact image build the offsets above were derived from.
+    // All-zero means "no approved identity": registration fails closed
+    // (provider returns -2 on the live-vs-pin memcmp) and the hook is
+    // skipped rather than armed against an unvetted build.
+    uint8_t   uuid[16];
 } MacWSIOMFBABI;
 
 static const MacWSIOMFBABI kMacWSIOMFBABIs[] = {
     { 0x5450, 0x5280a283, 0x940023a7, 0x1750,
       0xb4000080, 0xf9447001, 0xb4000041, 0xd61f083f,
-      0xb0, 0x98 }, // macOS 15.6.1 (24G90)
+      0xb0, 0x98,
+      { 0 } }, // macOS 15.6.1 (24G90) — uuid unknown here, fails closed
     { 0x4400, 0x52808d03, 0x94001f64, 0x11cc,
       0xb4000080, 0xf9439401, 0xb4000041, 0xd61f083f,
-      0x68, 0x50 }, // macOS 13.4 (Ventura)
+      0x68, 0x50,
+      { 0x7a, 0xc5, 0x31, 0xb7, 0x05, 0xf5, 0x38, 0xfe,
+        0x92, 0xe5, 0xda, 0x6d, 0x86, 0xd2, 0x2a, 0x14 } },
+      // macOS 13.4 (Ventura) — IOMobileFramebuffer 7AC531B7-05F5-38FE-
+      // 92E5-DA6D86D22A14, from the extracted rootfs image
+      // (private/tmp/dscout_ventura .../IOMobileFramebuffer, otool LC_UUID).
 };
 
 static const MacWSIOMFBABI *g_macws_iomfb_abi;
@@ -1761,6 +1790,28 @@ static const MacWSIOMFBABI *MacWSIOMFBABIResolve(
         }
     }
     return NULL;
+}
+
+// ---- MACWSHookPermitV2 registration --------------------------------------
+// The deployed provider's MSHookFunction is fail-closed: it patches only
+// targets pre-registered as (image-uuid, image-offset, expected-prologue)
+// permits.  Resolve the V2 symbol once per process; a provider that exports
+// nothing returns -9 and the caller's hook stays uninstalled — identical
+// fail-closed behavior to an unregistered target.  Every argument here is an
+// independently recorded pin: uuid of the exact image build, the target's
+// image offset, and the RE'd 16-byte prologue.  No live-image self-pinning.
+static int macws_register_hook_permit(const void *image_base,
+        const uint8_t *expected_uuid16, uint64_t image_offset,
+        const uint32_t expected[4]) {
+    typedef int (*permit_fn_t)(const void *, const void *,
+                               uint64_t, const uint32_t[4]);
+    static permit_fn_t permitFn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        permitFn = (permit_fn_t)dlsym(RTLD_DEFAULT, "MACWSHookPermitV2");
+    });
+    if (!permitFn || !image_base || !expected_uuid16 || !expected) return -9;
+    return permitFn(image_base, expected_uuid16, image_offset, expected);
 }
 // SkyLight`WS::Displays::CAWSManager::CAWSManager — the "another display
 // server owns the display" cbz x8 -> abort branch. 13.4: ctor+0x230 at
@@ -5847,6 +5898,9 @@ static void macws_configure_mono_interpreter_if_requested(void) {
 
 extern void MacWSInstallAudioRenderBridge(void);
 
+void *mmap_new(void *address, size_t size, int protection, int flags, int fd,
+               off_t offset);
+
 static _Atomic bool g_macws_controlcenter_airplay_route_configured = false;
 
 static void macws_configure_controlcenter_airplay_settings_route(void) {
@@ -5900,26 +5954,68 @@ static void macws_configure_controlcenter_airplay_settings_route(void) {
 // thread-local observation context (Diagnostics/MacWSLoaderObservation).
 // Record-only: return values, errno and loader error state are unchanged.
 static void **g_macws_cgx_audit_slot;   // &SkyLight gCurMsgAudit
+// D043 record-only observation — WS-local fixed globals (same
+// image-relative scheme as gCurMsgAudit).  Populated only when the
+// dedicated sender-observation sentinel armed the install; otherwise
+// NULL and every helper below is inert.
+static const uint8_t *g_macws_obs_right_desc;   // SkyLight @0x1d3dcb6c8
+static volatile uint64_t *g_macws_obs_lazy;     // SkyLight @0x1d8ba6b50
+
 static int (*macws_orig_sender_can_synth)(void *, void *);
-static int macws_diag_sender_can_synth(void *a0, void *a1) {
-    void *cred = g_macws_cgx_audit_slot ? *g_macws_cgx_audit_slot : NULL;
-    uint32_t sz = cred ? *(volatile uint32_t *)((char *)cred + 4) : 0;
-    uint32_t apid = (cred && sz >= 0x34)
-        ? *(volatile uint32_t *)((char *)cred + 0x28) : 0; // audit.pid
-    uint32_t aeuid = (cred && sz >= 0x34)
-        ? *(volatile uint32_t *)((char *)cred + 0x18) : 0; // audit.euid
-    // errno contract: the wrapper returns the ORIGINAL's errno to the
-    // caller — save it before Exit/logging, restore before return.
-    unsigned seq = MacWSLoaderObservationEnter();
-    int r = macws_orig_sender_can_synth(a0, a1);
-    int saved_errno = errno;
+
+// The wrapper bodies live in MacWSSenderObservation.c (invoke
+// functions) so the host test can exercise the exact forwarding path —
+// errno envelope, armed-gated captures, chain correlation.  The
+// env-hook pointers below keep the loader-observation window and the
+// runtime-diagnostics #### CGXSYNTH line working unchanged.
+typedef int (*macws_audit_right_fn)(void *, void *, void *);
+static macws_audit_right_fn macws_obs_orig_audit_right;
+static int macws_obs_audit_right(void *audit, void *desc, void *impl) {
+    return macws_sender_obs_disp_invoke(
+        (MacWSSenderObsDispFn)macws_obs_orig_audit_right,
+        audit, desc, impl);
+}
+
+typedef int (*macws_tcc_check_fn)(void *, void *);
+static macws_tcc_check_fn macws_obs_orig_tcc_check;
+static int macws_obs_tcc_check(void *audit, void *service) {
+    return macws_sender_obs_impl_invoke(
+        (MacWSSenderObsImplFn)macws_obs_orig_tcc_check,
+        audit, service, &g_macws_obs_lazy);
+}
+
+static unsigned macws_obs_loader_pre(void *ctx) {
+    (void)ctx;
+    return MacWSLoaderObservationEnter();
+}
+
+static void macws_obs_gate_post(void *ctx,
+                                const MacWSSenderObsRecord *rec,
+                                uint32_t aeuid, uint32_t apid,
+                                unsigned seq) {
+    (void)ctx;
     MacWSLoaderObservationExit();
-    fprintf(stderr,
-            "#### CGXSYNTH cred=%p size=%u euid=%u pid=%u rc=%d seq=%u\n",
-            cred, sz, aeuid, apid, r, seq);
-    fflush(stderr);
-    errno = saved_errno;
-    return r;
+    // #### CGXSYNTH text line remains tied to the runtime-diagnostics
+    // sentinel only — unchanged behavior, no per-frame logs otherwise.
+    if (macws_runtime_diagnostics_enabled()) {
+        fprintf(stderr,
+                "#### CGXSYNTH cred=%#llx size=%u euid=%u pid=%u "
+                "rc=%d seq=%u\n",
+                (unsigned long long)rec->audit_ptr, rec->audit_size,
+                aeuid, apid, rec->rc, seq);
+        fflush(stderr);
+    }
+}
+
+static int macws_diag_sender_can_synth(void *a0, void *a1) {
+    static const MacWSSenderObsGateEnv env = {
+        .audit_slot = &g_macws_cgx_audit_slot,
+        .right_desc = &g_macws_obs_right_desc,
+        .pre_orig = macws_obs_loader_pre,
+        .post_orig = macws_obs_gate_post,
+    };
+    return macws_sender_obs_gate_invoke(
+        (MacWSSenderObsGateFn)macws_orig_sender_can_synth, a0, a1, &env);
 }
 
 void loadImageCallback(const struct mach_header* header, intptr_t vmaddr_slide) {
@@ -6069,26 +6165,72 @@ void loadImageCallback(const struct mach_header* header, intptr_t vmaddr_slide) 
                 0xb9, 0x8b, 0xb7, 0x38, 0x73, 0xcd, 0x18, 0x80 };
             // SkyLight-22F82 gate prologue @+0x318464 (RE-verified):
             //   pacibsp / sub sp,#0x70 / stp x29,x30,[sp,#0x60] /
-            //   add x29,sp,#0x60
-            const uint32_t gate_prologue[4] = {
-                0xd503237f, 0xd101c3ff, 0xa9067bfd, 0x910183fd };
+            //   add x29,sp,#0x60  — shared pin constant (D043: single
+            //   source of truth, byte-verified vs analysis/SkyLight_22F82)
+            const uint32_t *gate_prologue = kMacWSSenderObsGatePrologue;
+            // D043: dedicated sender-observation sentinel — deliberately
+            // NOT the macws_runtime_diagnostics umbrella (that flag also
+            // activates an alternate display producer, which would make
+            // any observation non-causal).  This switch arms only the
+            // three record-only boundaries below; still fail-closed via
+            // the same permit contract, still requires the real WS exe.
+            BOOL senderObs = isWS && macws_sender_observation_enabled();
             int permit = -9;
-            if (isWS && macws_runtime_diagnostics_enabled() && permitFn) {
+            if (isWS && (macws_runtime_diagnostics_enabled() || senderObs)
+                && permitFn) {
                 permit = permitFn(header, skylight_22f82_uuid,
                                   0x1853fd464ull - 0x1850e5000ull,
                                   gate_prologue);
             }
             fprintf(stderr,
                     "#### CGXSYNTH-INSTALL gate=%p slot=%p hdr=%p "
-                    "isWS=%d diag=%d permitFn=%p permit=%d\n",
+                    "isWS=%d diag=%d senderObs=%d permitFn=%p permit=%d\n",
                     gate, g_macws_cgx_audit_slot, (void *)header,
-                    isWS, macws_runtime_diagnostics_enabled(),
+                    isWS, macws_runtime_diagnostics_enabled(), senderObs,
                     (void *)permitFn, permit);
             fflush(stderr);
             if (gate && permit == 0) {
                 MSHookFunction(gate,
                                (void *)macws_diag_sender_can_synth,
                                (void **)&macws_orig_sender_can_synth);
+            }
+            // D043 record-only boundaries: dispatcher + impl.  Same
+            // dedicated sentinel, same UUID/offset/prologue permit
+            // contract; each installs independently (fail closed per
+            // site).  WS-local globals are resolved image-relative
+            // exactly like gCurMsgAudit above.  Prologue pins verified
+            // byte-exact in analysis/SkyLight_22F82.
+            if (senderObs && permitFn) {
+                g_macws_obs_right_desc = (const uint8_t *)(
+                    (uintptr_t)header + MACWS_SENDER_OBS_OFF_RIGHT_DESC);
+                g_macws_obs_lazy = (volatile uint64_t *)(
+                    (uintptr_t)header + MACWS_SENDER_OBS_OFF_LAZY_CHECKER);
+                void *disp = (void *)((uintptr_t)header +
+                                      MACWS_SENDER_OBS_OFF_DISP);
+                void *impl = (void *)((uintptr_t)header +
+                                      MACWS_SENDER_OBS_OFF_IMPL);
+                int pd = permitFn(header, skylight_22f82_uuid,
+                                  MACWS_SENDER_OBS_OFF_DISP,
+                                  kMacWSSenderObsDispPrologue);
+                int pi = permitFn(header, skylight_22f82_uuid,
+                                  MACWS_SENDER_OBS_OFF_IMPL,
+                                  kMacWSSenderObsImplPrologue);
+                fprintf(stderr,
+                        "#### SENDEROBS-INSTALL disp=%p impl=%p "
+                        "rightDesc=%p lazy=%p permitDisp=%d permitImpl=%d\n",
+                        disp, impl, (void *)g_macws_obs_right_desc,
+                        (void *)g_macws_obs_lazy, pd, pi);
+                fflush(stderr);
+                if (pd == 0) {
+                    MSHookFunction(disp,
+                                   (void *)macws_obs_audit_right,
+                                   (void **)&macws_obs_orig_audit_right);
+                }
+                if (pi == 0) {
+                    MSHookFunction(impl,
+                                   (void *)macws_obs_tcc_check,
+                                   (void **)&macws_obs_orig_tcc_check);
+                }
             }
         }
             
@@ -6296,12 +6438,25 @@ void loadImageCallback(const struct mach_header* header, intptr_t vmaddr_slide) 
                 (uintptr_t)header + iomfbAbi->publicSwapEndOffset);
             if (memcmp(publicSwapEnd, expectedSwapEndWrapper,
                        sizeof(expectedSwapEndWrapper)) == 0) {
-                MSHookFunction(publicSwapEnd,
-                    (void *)MacwsIOMobileFramebufferSwapEnd_new,
-                    (void **)&g_macws_orig_iomfb_swap_end);
-                fprintf(stderr,
-                    "#### COEXIST API SwapEnd hook installed target=%p trampoline=%p\n",
-                    publicSwapEnd, g_macws_orig_iomfb_swap_end);
+                // Register the (uuid,offset,prologue) permit the fail-closed
+                // provider requires.  All three values are independently
+                // pinned in the ABI table: uuid of the exact build, the
+                // publicSwapEnd image offset, and the wrapper signature.
+                int permit_rc = macws_register_hook_permit(
+                    header, iomfbAbi->uuid, iomfbAbi->publicSwapEndOffset,
+                    expectedSwapEndWrapper);
+                if (permit_rc == 0) {
+                    MSHookFunction(publicSwapEnd,
+                        (void *)MacwsIOMobileFramebufferSwapEnd_new,
+                        (void **)&g_macws_orig_iomfb_swap_end);
+                    fprintf(stderr,
+                        "#### COEXIST API SwapEnd hook installed target=%p trampoline=%p\n",
+                        publicSwapEnd, g_macws_orig_iomfb_swap_end);
+                } else {
+                    fprintf(stderr,
+                        "#### COEXIST API SwapEnd hook skipped: "
+                        "permit refused rc=%d\n", permit_rc);
+                }
             } else {
                 const uint32_t *actual = (const uint32_t *)publicSwapEnd;
                 fprintf(stderr,
@@ -6356,8 +6511,21 @@ void loadImageCallback(const struct mach_header* header, intptr_t vmaddr_slide) 
         // after CoreFoundation can parse their metadata.
         xpc_object_t dict = (xpc_object_t)xpc_dictionary_create(NULL, NULL, 0);
         xpc_dictionary_set_uint64(dict, "/System/Library/Frameworks/Metal.framework/Metal", 2);
-        int(*_xpc_bootstrap_services_fn)(xpc_object_t) =
+        void *_xpc_bootstrap_services_raw =
             MSFindSymbol((MSImageRef)header, "__xpc_bootstrap_services");
+        int(*_xpc_bootstrap_services_fn)(xpc_object_t) = NULL;
+        if (_xpc_bootstrap_services_raw) {
+            // MSFindSymbol returns the raw linked address; the direct call
+            // below is a C function pointer and uses the A-key/zero contract.
+#if __arm64e__
+            _xpc_bootstrap_services_fn = (int(*)(xpc_object_t))
+                ptrauth_sign_unauthenticated(_xpc_bootstrap_services_raw,
+                                             ptrauth_key_asia, 0);
+#else
+            _xpc_bootstrap_services_fn = (int(*)(xpc_object_t))
+                _xpc_bootstrap_services_raw;
+#endif
+        }
         fprintf(stderr, "#### XPC_BOOTSTRAP: fn=%p dict=%p "
             "(registering Metal compiler service)\n",
             _xpc_bootstrap_services_fn, dict);
@@ -11909,8 +12077,7 @@ __attribute__((constructor)) void InitStuff() {
     // that short-lived process made a cold dpkg configure fail before the
     // trust closure could be restored.  The caller marks only that utility
     // process; its normal validation and exit status remain authoritative.
-    const char *utility_process = getenv("MACWS_UTILITY_PROCESS");
-    if (utility_process && strcmp(utility_process, "1") == 0) return;
+    if (MacWSIsUtilityProcess()) return;
 
     // VS Code 1.130 marks both its login shell and the Electron-as-Node
     // environment printer with this exact value.  Runtime-confirmed: running
@@ -11920,8 +12087,7 @@ __attribute__((constructor)) void InitStuff() {
     // same narrow marker, while this dylib's dyld interposes (notably
     // os_variant) remain active.  VS Code deletes the marker from the parsed
     // result before launching its real main/render/GPU processes.
-    const char *shell_env = getenv("VSCODE_RESOLVING_ENVIRONMENT");
-    if (shell_env && strcmp(shell_env, "1") == 0) {
+    if (MacWSIsResolvingShellEnvironment()) {
         fprintf(stderr,
             "#### VSCODE-SHELL-ENV minimal compatibility mode: "
             "GUI/JIT/AGX constructors disabled\n");
@@ -13655,13 +13821,19 @@ int getaudit_addr_new(auditinfo_addr_t *auditinfo_addr, u_int length) {
     return 0;
 }
 
-void *mmap_new(void *address, size_t size, int protection, int flags, int fd,
-               off_t offset) {
+static void *macws_mmap_from_caller(
+        void *caller, void *address, size_t size, int protection, int flags,
+        int fd, off_t offset) {
+    void *aligned_result = NULL;
+    if (MacWSWeChatTryAlignedReservation(
+            caller, address, size, protection, flags, fd, offset, 0,
+            &aligned_result)) {
+        return aligned_result;
+    }
     void *result = mmap(address, size, protection, flags, fd, offset);
     if (getenv("MACWS_STEAM_VA_DIAGNOSTICS") &&
         size >= (1ULL << 30)) {
         int saved_error = errno;
-        void *caller = __builtin_return_address(0);
         Dl_info image = {0};
         dladdr(caller, &image);
         fprintf(stderr,
@@ -13673,6 +13845,17 @@ void *mmap_new(void *address, size_t size, int protection, int flags, int fd,
                 (unsigned long long)(image.dli_fbase
                     ? (uintptr_t)caller - (uintptr_t)image.dli_fbase : 0));
         fflush(stderr);
+        errno = saved_error;
+    }
+    if (result == MAP_FAILED) {
+        int saved_error = errno;
+        aligned_result = NULL;
+        if (MacWSWeChatTryAlignedReservation(
+                caller, address, size, protection, flags, fd, offset,
+                saved_error, &aligned_result)) {
+            errno = saved_error;
+            return aligned_result;
+        }
         errno = saved_error;
     }
     if (!macws_jit_mprotect_compat_enabled() ||
@@ -13690,6 +13873,25 @@ void *mmap_new(void *address, size_t size, int protection, int flags, int fd,
         macws_jit_record_range(result, size, protection);
     }
     return result;
+}
+
+void *mmap_new(void *address, size_t size, int protection, int flags, int fd,
+               off_t offset) {
+    return macws_mmap_from_caller(__builtin_return_address(0), address, size,
+                                  protection, flags, fd, offset);
+}
+
+// The UUID-locked WeChat AppEx port changes its chained `_mmap` import to the
+// same-length flat-lookup name `_mwmp`. AppEx is already mapped before an
+// inserted-library constructor can receive an add-image callback, so binding
+// the exact import is the earliest reliable boundary. Keep this symbol's ABI
+// identical to mmap and route through the ordinary interposed implementation;
+// all non-matching calls retain mmap_new's existing behavior.
+__attribute__((visibility("default")))
+void *mwmp(void *address, size_t size, int protection, int flags, int fd,
+           off_t offset) {
+    return macws_mmap_from_caller(__builtin_return_address(0), address, size,
+                                  protection, flags, fd, offset);
 }
 
 int mprotect_new(void *address, size_t size, int protection) {
@@ -15351,39 +15553,15 @@ DYLD_INTERPOSE(objc_alloc_trace, objc_alloc);
 // WS and clients, so both rewrites are consistent.
 #define CARENDER_ORIG "com.apple.CARenderServer"
 #define CARENDER_NEW  "com.apple.macosbooter.CARenderServer"
-#define FRONTBOARD_SYSTEM_ORIG "com.apple.frontboard.systemappservices"
-#define FRONTBOARD_SYSTEM_NEW  "com.apple.macosbooter.frontboard.systemappservices"
-#define VIEWBRIDGE_AUXILIARY_ORIG "com.apple.ViewBridgeAuxiliary"
-#define VIEWBRIDGE_AUXILIARY_NEW  "com.apple.macosbooter.ViewBridgeAuxiliary"
-#define EXTENSIONKIT_SERVICE_ORIG "com.apple.extensionkitservice"
-#define EXTENSIONKIT_SERVICE_NEW  "com.apple.macosbooter.extensionkitservice"
-#define HISERVICES_SERVICE_ORIG "com.apple.hiservices-xpcservice"
-#define HISERVICES_SERVICE_NEW  "com.apple.macosbooter.hiservices-xpcservice"
+#define DISKARBITRATIOND_SERVICE_ORIG \
+    "com.apple.DiskArbitration.diskarbitrationd"
+#define DISKARBITRATIOND_SERVICE_NEW \
+    "com.apple.macosbooter.DiskArbitration.diskarbitrationd"
 #define AUTHD_SERVICE_ORIG "com.apple.authd"
 #define AUTHD_SERVICE_NEW  "com.apple.macosbooter.authd"
-#define CORESERVICESD_SERVICE_ORIG "com.apple.CoreServices.coreservicesd"
-#define CORESERVICESD_SERVICE_NEW \
-    "com.apple.macosbooter.CoreServices.coreservicesd"
-#define QUICKLOOK_THUMBNAILS_ORIG "com.apple.quicklook.ThumbnailsAgent"
-#define QUICKLOOK_THUMBNAILS_NEW \
-    "com.apple.macosbooter.quicklook.ThumbnailsAgent"
-#define QUICKLOOK_THUMBNAILS_CACHE_DELETE_ORIG \
-    "com.apple.quicklook.ThumbnailsAgent.CacheDelete"
-#define QUICKLOOK_THUMBNAILS_CACHE_DELETE_NEW \
-    "com.apple.macosbooter.quicklook.ThumbnailsAgent.CacheDelete"
-#define QUICKLOOK_SERVICE_ORIG "com.apple.quicklook"
-#define QUICKLOOK_SERVICE_NEW "com.apple.macosbooter.quicklook"
-#define QUICKLOOKD_XPC_SERVICE_ORIG "com.apple.quicklookd.xpc"
-#define QUICKLOOKD_XPC_SERVICE_NEW "com.apple.macosbooter.quicklookd.xpc"
-#define QUICKLOOK_SATELLITE_ORIG "com.apple.quicklook.satellite"
-#define QUICKLOOK_SATELLITE_NEW "com.apple.macosbooter.quicklook.satellite"
-#define PLUGINKIT_PKD_SERVICE_ORIG "com.apple.pluginkit.pkd"
-#define PLUGINKIT_PKD_SERVICE_NEW "com.apple.macosbooter.pluginkit.pkd"
 #define DESKTOP_SERVICES_HELPER_ORIG "com.apple.DesktopServicesHelper"
 #define DESKTOP_SERVICES_HELPER_NEW \
     "com.apple.macosbooter.DesktopServicesHelper"
-#define DOCK_HELPER_SERVICE_ORIG "com.apple.dock.helper"
-#define DOCK_HELPER_SERVICE_NEW  "com.apple.macosbooter.dock.helper"
 
 static void macws_register_filecoordination_bundle_if_needed(
         const char *name) {
@@ -15417,263 +15595,22 @@ static void macws_register_dock_helper_bundle_if_needed(void) {
              "/var/jb/usr/macOS/Frameworks");
     xpc_add_bundle(path, 2);
 }
-#define GEOD_XPC_SERVICE "com.apple.geod"
-#define GEOD_XPC_SERVICE_NEW "com.apple.macosbooter.geod"
-#define DISKARBITRATIOND_SERVICE_ORIG \
-    "com.apple.DiskArbitration.diskarbitrationd"
-#define DISKARBITRATIOND_SERVICE_NEW \
-    "com.apple.macosbooter.DiskArbitration.diskarbitrationd"
-#define LOCATIOND_DESKTOP_AGENT_ORIG \
-    "com.apple.locationd.desktop.agent"
-#define LOCATIOND_DESKTOP_AGENT_NEW \
-    "com.apple.macosbooter.locationd.desktop.agent"
-#define LOCATIOND_DESKTOP_REGISTRATION_ORIG \
-    "com.apple.locationd.desktop.registration"
-#define LOCATIOND_DESKTOP_REGISTRATION_NEW \
-    "com.apple.macosbooter.locationd.desktop.registration"
-#define LOCATIOND_DESKTOP_SPI_ORIG \
-    "com.apple.locationd.desktop.spi"
-#define LOCATIOND_DESKTOP_SPI_NEW \
-    "com.apple.macosbooter.locationd.desktop.spi"
-#define LOCATIOND_DESKTOP_SYNCHRONOUS_ORIG \
-    "com.apple.locationd.desktop.synchronous"
-#define LOCATIOND_DESKTOP_SYNCHRONOUS_NEW \
-    "com.apple.macosbooter.locationd.desktop.synchronous"
-#define LOCATIOND_SIMULATION_ORIG "com.apple.locationd.simulation"
-#define LOCATIOND_SIMULATION_NEW \
-    "com.apple.macosbooter.locationd.simulation"
-static const char *macws_settings_extension_bootstrap_name(
-    const char *name) {
-    if (!name) return name;
-    const char *program = getprogname();
-    const char *appExtension = getenv("MACWS_APP_EXTENSION");
-    BOOL isSettingsHost = program && !strcmp(program, "System Settings");
-    BOOL isSettingsExtension = appExtension && !strcmp(appExtension, "1");
-    if (!isSettingsHost && !isSettingsExtension) return name;
-
-    static const char extensionKitSuffix[] = ".extensionkit.internal";
-    static const char viewBridgeSuffix[] = ".viewbridge";
-    const char *suffix = NULL;
-    size_t nameLength = strlen(name);
-    size_t suffixLength = sizeof(extensionKitSuffix) - 1;
-    if (nameLength > suffixLength &&
-        !strcmp(name + nameLength - suffixLength, extensionKitSuffix)) {
-        suffix = extensionKitSuffix;
-    } else {
-        suffixLength = sizeof(viewBridgeSuffix) - 1;
-        if (nameLength > suffixLength &&
-            !strcmp(name + nameLength - suffixLength, viewBridgeSuffix))
-            suffix = viewBridgeSuffix;
-    }
-    if (!suffix) return name;
-
-    size_t identifierLength = nameLength - suffixLength;
-    if (identifierLength <= strlen("com.apple.") ||
-        strncmp(name, "com.apple.", strlen("com.apple.")) != 0)
-        return name;
-    for (size_t index = 0; index < identifierLength; index++) {
-        char character = name[index];
-        if (!((character >= 'a' && character <= 'z') ||
-              (character >= 'A' && character <= 'Z') ||
-              (character >= '0' && character <= '9') ||
-              character == '.' || character == '-')) return name;
-    }
-    static __thread char rewritten[512];
-    int length = snprintf(
-        rewritten, sizeof(rewritten),
-        "com.macwsguide.settings-extension-carrier.%.*s%s",
-        (int)identifierLength, name, suffix);
-    return length > 0 && (size_t)length < sizeof(rewritten)
-        ? rewritten : name;
-}
-
-static const char *macws_private_bootstrap_lsd_service_name(const char *name) {
-    if (!name) return name;
-    static const char lsdPrefix[] = "com.apple.lsd.";
-    bool isLsdService = !strncmp(name, lsdPrefix, sizeof(lsdPrefix) - 1);
-    bool isTranslocation = !strcmp(name, "com.apple.security.translocation");
-    if (!isLsdService && !isTranslocation) return name;
-
-    const char *role = getenv("MACWS_LSD_ROLE");
-    bool systemFamily = role && !strcmp(role, "system");
-    const char *suffix = isLsdService
-        ? name + sizeof(lsdPrefix) - 1 : "security.translocation";
-    if (role && !strcmp(role, "session") &&
-        (!strcmp(suffix, "dissemination") || !strcmp(suffix, "encryption")))
-        systemFamily = true;
-    if (isTranslocation && !systemFamily)
-        return "com.apple.macosbooter.security.translocation";
-
-    static _Thread_local char rewritten[192];
-    int length = snprintf(rewritten, sizeof(rewritten),
-                          systemFamily
-                              ? "com.apple.macosbooter.lsd.system.%s"
-                              : "com.apple.macosbooter.lsd.%s",
-                          suffix);
-    return length > 0 && (size_t)length < sizeof(rewritten)
-        ? rewritten : name;
-}
 
 static const char *macws_private_bootstrap_service_name(const char *name) {
     if (!name) return name;
-    // The settings-extension launch proxy is the first iOS image submitted to
-    // RunningBoard, so launchd allocates its managed endpoints under the proxy
-    // unique bundle identifier. Ventura derives each peer name from the real
-    // pane's LSApplicationExtensionRecord. Runtime `launchctl procinfo` showed
-    // the corresponding carrier endpoint pair; map names only, preserving the
-    // original managed ports and ExtensionKit/ViewBridge wire protocols.
-    const char *settingsEndpoint =
-        macws_settings_extension_bootstrap_name(name);
-    if (settingsEndpoint != name) return settingsEndpoint;
-    if (!strcmp(name, CARENDER_ORIG))
-        return CARENDER_NEW;
-    // Keep the static-interpose route complete.  Most clients also pass
-    // through Metal_hooks.x's libxpc hooks, but hosted ExtensionKit processes
-    // deliberately cannot dirty libxpc text after their sandbox is installed.
-    // Runtime-confirmed by appearance-debug-marker-oslog.txt (2026-08-04):
-    // Appearance issued 243 lookups for com.apple.lsd.modifydb which the
-    // extension sandbox rejected with error 159, followed by
-    // +[LSBundleRecord bundleRecordForCurrentProcess] returning nil.  These
-    // names are the exact MachServices published by MacWS's Ventura daemons;
-    // rewriting at dyld's bootstrap/xpc interpose boundary keeps the stock LS,
-    // preferences, IconServices and SystemStatus protocols intact.
-    if (!strcmp(name, "com.apple.systemstatus"))
-        return "com.apple.macosbooter.systemstatus";
-    if (!strcmp(name, "com.apple.systemstatus.publisher"))
-        return "com.apple.macosbooter.systemstatus.publisher";
-    if (!strcmp(name, "com.apple.systemstatus.activityattribution"))
-        return "com.apple.macosbooter.systemstatus.activityattribution";
-    if (!strcmp(name, "com.apple.coreservices.launchservicesd"))
-        return "com.apple.macosbooter.coreservices.launchservicesd";
-    if (!strcmp(name, "com.apple.cfprefsd.daemon")) {
-        const char *mobileIdentity =
-            getenv("MACWS_SYNTHETIC_MOBILE_USER");
-        if (geteuid() == 501 && mobileIdentity &&
-            strcmp(mobileIdentity, "1") == 0)
-            return "com.apple.macosbooter.cfprefsd.agent.501";
-        return "com.apple.macosbooter.cfprefsd.daemon";
-    }
-    if (!strcmp(name, "com.apple.cfprefsd.agent")) {
-        // A real macOS login session owns one cfprefsd agent per uid.  iOS
-        // has no user launchd domains, so MacWS publishes uid 0 and uid 501
-        // agents under distinct outer-bootstrap names.  Route only processes
-        // carrying the explicit synthetic uid-501 identity contract; root
-        // desktop clients retain the established endpoint.
-        const char *mobileIdentity =
-            getenv("MACWS_SYNTHETIC_MOBILE_USER");
-        if (geteuid() == 501 && mobileIdentity &&
-            strcmp(mobileIdentity, "1") == 0)
-            return "com.apple.macosbooter.cfprefsd.agent.501";
-        return "com.apple.macosbooter.cfprefsd.agent";
-    }
-    // iPadOS publishes the AudioComponentRegistrar protocol from
-    // mediaserverd.  Runtime-confirmed on 2026-09-15: an unisolated Ventura
-    // AudioComponentFindNext request was serviced by mediaserverd pid 380 and
-    // returned the iOS component catalog; DefaultOutput was absent even
-    // though Ventura coreaudiod exposed a live Loopback output stream.  Keep
-    // the unchanged Ventura registrar and all chroot clients on their own
-    // bootstrap endpoint so AudioToolbox receives the matching macOS catalog.
-    if (!strcmp(name, "com.apple.audio.AudioComponentRegistrar"))
-        return "com.apple.macosbooter.audio.AudioComponentRegistrar";
-    if (!strcmp(name, "com.apple.iconservices"))
-        return "com.apple.macosbooter.iconservices";
-    if (!strcmp(name, "com.apple.iconservices.store"))
-        return "com.apple.macosbooter.iconservices.store";
-    // Ventura Quick Look discovers both modern preview/thumbnail extensions
-    // through pkd. Runtime oslog on the target showed those requests reaching
-    // the iPadOS pkd (pid 1836), whose LaunchServices store has neither macOS
-    // extension point. Keep PluginKit's protocol intact and isolate only the
-    // colliding bootstrap name so clients and the stock Ventura pkd share the
-    // same macOS LaunchServices database.
-    if (!strcmp(name, PLUGINKIT_PKD_SERVICE_ORIG))
-        return PLUGINKIT_PKD_SERVICE_NEW;
-    // Runtime-confirmed via the target process image UUID and crash report:
-    // Finder's public lookup activated iPadOS's uid-501 thumbnail agent
-    // (BA2DE509-...), not the installed Ventura agent (6FF47A91-...). Keep the
-    // stock QuickLookThumbnailing protocol and isolate only its two bootstrap
-    // names so the Ventura client and listener meet in the same namespace.
-    if (!strcmp(name, QUICKLOOK_THUMBNAILS_ORIG))
-        return QUICKLOOK_THUMBNAILS_NEW;
-    if (!strcmp(name, QUICKLOOK_THUMBNAILS_CACHE_DELETE_ORIG))
-        return QUICKLOOK_THUMBNAILS_CACHE_DELETE_NEW;
-    if (!strcmp(name, QUICKLOOK_SERVICE_ORIG))
-        return QUICKLOOK_SERVICE_NEW;
-    if (!strcmp(name, QUICKLOOKD_XPC_SERVICE_ORIG))
-        return QUICKLOOKD_XPC_SERVICE_NEW;
-    // RE-confirmed in Ventura 13.4 QuickLook UUID represented by the loaded
-    // image at -[QLServerSatellite _connect]+0x68: legacy thumbnails create an
-    // XPC-service connection to this exact bundle identifier. Runtime LLDB on
-    // the iPad showed _connect and _sendSetupMessage... each run once while no
-    // QuickLookSatellite process appeared and neither completion nor failure
-    // handler fired. macos_gui.sh publishes the unchanged satellite protocol
-    // as a root launchd Mach service because the chroot has no per-user XPC
-    // bundle activation domain.
-    if (!strcmp(name, QUICKLOOK_SATELLITE_ORIG))
-        return QUICKLOOK_SATELLITE_NEW;
-    if (!strcmp(name, "com.apple.carboncore.csnameddata"))
-        return "com.apple.macosbooter.carboncore.csnameddata";
-    // RE-confirmed from Ventura 13.4 CarbonCore's _initSeedService and the
-    // stock com.apple.coreservicesd launch plist: CoreDrag asks this daemon
-    // for the CSSeed v0x10001 client table before it creates a drag session.
-    // Runtime-confirmed on the target: without this service CoreDragCreate
-    // returns -900 after _CSCreateSeed("com.apple.coredragseed", ...).
-    // Isolate the real Ventura daemon from any iPadOS CarbonCore endpoint;
-    // both its bootstrap check-in and every injected client traverse here.
-    if (!strcmp(name, CORESERVICESD_SERVICE_ORIG))
-        return CORESERVICESD_SERVICE_NEW;
-    if (!strcmp(name, DOCK_HELPER_SERVICE_ORIG))
-        return DOCK_HELPER_SERVICE_NEW;
-    // filecoordinationd claims its endpoints through bootstrap_check_in
-    // (RE-confirmed: /usr/sbin/filecoordinationd+0x2cf0 checks in
-    // "com.apple.FileCoordination.kernel.ipc" directly; the FileCoordination
-    // and ProgressReporting listeners enter through the same name-bearing
-    // check-in path).  The job plist publishes collision-free macosbooter
-    // names, so the stock names must translate here just like every other
-    // shared-cache lookup — without this the daemon's check-ins land on the
-    // iPadOS-owned public names, are rejected, and the declared endpoints
-    // stay launchd-held with active=0.  Clients of the public names are
-    // already steered to the per-client proxy bundles by the earlier
-    // xpc_connection_create_mach_service intercept, which matches on the
-    // original name before this table runs.
+    const char *endpoint = MacWSDesktopServiceName(name, getprogname());
+    if (endpoint != name) return endpoint;
+
+    // These endpoints are specific to the bootstrap interpose.
+    if (!strcmp(name, CARENDER_ORIG)) return CARENDER_NEW;
+    // These fork-owned listeners check in through bootstrap rather than
+    // the XPC bundle constructor; keep their private endpoint mappings.
     if (!strcmp(name, "com.apple.FileCoordination"))
         return "com.apple.macosbooter.FileCoordination";
     if (!strcmp(name, "com.apple.ProgressReporting"))
         return "com.apple.macosbooter.ProgressReporting";
     if (!strcmp(name, "com.apple.FileCoordination.kernel.ipc"))
         return "com.apple.macosbooter.FileCoordination.kernel.ipc";
-    const char *lsdEndpoint = macws_private_bootstrap_lsd_service_name(name);
-    if (lsdEndpoint != name) return lsdEndpoint;
-    // Ventura's four desktop CoreLocation endpoints are a different protocol
-    // surface from iPadOS 16's similarly named services.  Runtime logs on the
-    // target first showed `getLocationServicesCapableWithReplyBlock:` rejected
-    // by the iOS synchronous NSXPC interface.  A subsequent run of Ventura's
-    // real locationd reached CLLocationController only after its uid-205
-    // cache tree existed, but then exited cleanly because this interposer also
-    // rewrote the daemon's own desktop check-ins to the already-owned iOS
-    // names.  Give all four desktop endpoints collision-free names and apply
-    // the mapping symmetrically to the stock daemon and its stock clients.
-    if (!strcmp(name, LOCATIOND_DESKTOP_AGENT_ORIG))
-        return LOCATIOND_DESKTOP_AGENT_NEW;
-    if (!strcmp(name, LOCATIOND_DESKTOP_REGISTRATION_ORIG))
-        return LOCATIOND_DESKTOP_REGISTRATION_NEW;
-    if (!strcmp(name, LOCATIOND_DESKTOP_SPI_ORIG))
-        return LOCATIOND_DESKTOP_SPI_NEW;
-    if (!strcmp(name, LOCATIOND_DESKTOP_SYNCHRONOUS_ORIG))
-        return LOCATIOND_DESKTOP_SYNCHRONOUS_NEW;
-    // Ventura's simulation controller is the stock, typed ingestion point for
-    // CLLocation objects.  Keep it separate from iPadOS locationd's endpoint
-    // so the native MacWS provider can feed the real iPad location into the
-    // Ventura provider graph without replacing CLLocationManager results.
-    if (!strcmp(name, LOCATIOND_SIMULATION_ORIG))
-        return LOCATIOND_SIMULATION_NEW;
-    // GeoServices wire formats are release-specific.  Runtime-confirmed on
-    // iPadOS 16.3: Ventura Maps reached iOS geod but received GEOErrorDomain
-    // Code=-10 ("No resources in request") and rendered only the empty tile
-    // grid.  Route both the stock Ventura listener and its clients to a
-    // collision-free endpoint; payloads still terminate in Ventura's real
-    // com.apple.geod executable.
-    if (!strcmp(name, GEOD_XPC_SERVICE))
-        return GEOD_XPC_SERVICE_NEW;
     // CoreFoundation's Ventura _CFVolumeObserver asks DiskArbitration for the
     // initial mounted-volume set and a terminal "existing events received"
     // event.  Runtime sampling of the stock Ventura sharedfilelistd on
@@ -15685,19 +15622,6 @@ static const char *macws_private_bootstrap_service_name(const char *name) {
     // and leaves iPadOS diskarbitrationd and its storage clients untouched.
     if (!strcmp(name, DISKARBITRATIOND_SERVICE_ORIG))
         return DISKARBITRATIOND_SERVICE_NEW;
-    // FrontBoard's BSServiceConnection resolves its domain endpoint with raw
-    // bootstrap_look_up rather than xpc_connection_create_mach_service.
-    // Keep this mapping identical to macws_private_chroot_service_name() so
-    // Maps reaches Ventura UIKitSystem instead of iPadOS SpringBoard regardless
-    // of which public transport wrapper the framework selects.
-    if (!strcmp(name, FRONTBOARD_SYSTEM_ORIG))
-        return FRONTBOARD_SYSTEM_NEW;
-    if (!strcmp(name, VIEWBRIDGE_AUXILIARY_ORIG))
-        return VIEWBRIDGE_AUXILIARY_NEW;
-    if (!strcmp(name, EXTENSIONKIT_SERVICE_ORIG))
-        return EXTENSIONKIT_SERVICE_NEW;
-    if (!strcmp(name, HISERVICES_SERVICE_ORIG))
-        return HISERVICES_SERVICE_NEW;
     if (!strcmp(name, AUTHD_SERVICE_ORIG))
         return AUTHD_SERVICE_NEW;
     // RE-confirmed against Ventura 13.4 DesktopServicesPriv at
@@ -16031,8 +15955,6 @@ static void *vproc_swap_string_new(void *vproc, int key,
     return error;
 }
 
-static bool macws_synthetic_mobile_user_enabled(void);
-
 // A normal macOS system bootstrap and login bootstrap never share
 // _CS_DARWIN_USER_DIR: root lsd owns the system store while the login lsd owns
 // a per-user store. MacWS has to submit both jobs to one outer launchd domain
@@ -16073,49 +15995,6 @@ static size_t macws_confstr_new(int name, char *buffer, size_t length) {
         }
     }
     return confstr(name, buffer, length);
-}
-
-// launchdchrootexec can correctly enter the chroot as uid/gid 501, but the
-// restored Ventura rootfs has no uid-501 account (`id -P mobile` and
-// getpwuid(501) both return no record).  Runtime-confirmed consequences are
-// upstream of 7DTD: a genuine uid-501 cfprefsd agent starts, yet a stock
-// `defaults write` round-trip reports "Could not write domain" because
-// CoreFoundation cannot resolve that login agent's home.
-//
-// Supply the missing login identity only to explicitly tagged uid-501
-// processes.  A native directory-service record always wins.  No preference
-// result, write status or application value is fabricated; cfprefsd still
-// performs its normal plist I/O and atomic replacement below /Users/mobile.
-static bool macws_synthetic_mobile_user_enabled(void) {
-    const char *enabled = getenv("MACWS_SYNTHETIC_MOBILE_USER");
-    return geteuid() == 501 && enabled && strcmp(enabled, "1") == 0;
-}
-
-static struct passwd g_macws_mobile_passwd = {
-    .pw_name = "mobile",
-    .pw_passwd = "*",
-    .pw_uid = 501,
-    .pw_gid = 501,
-    .pw_change = 0,
-    .pw_class = "",
-    .pw_gecos = "Mobile User",
-    .pw_dir = "/Users/mobile",
-    .pw_shell = "/bin/bash",
-    .pw_expire = 0,
-};
-
-static struct passwd *macws_getpwuid(uid_t uid) {
-    struct passwd *record = getpwuid(uid);
-    if (record || uid != 501 || !macws_synthetic_mobile_user_enabled())
-        return record;
-    return &g_macws_mobile_passwd;
-}
-
-static struct passwd *macws_getpwnam(const char *name) {
-    struct passwd *record = getpwnam(name);
-    if (record || !name || strcmp(name, "mobile") != 0 ||
-        !macws_synthetic_mobile_user_enabled()) return record;
-    return &g_macws_mobile_passwd;
 }
 
 static id (*macws_lsd_database_store_url_orig)(id, SEL) = NULL;
@@ -16479,35 +16358,6 @@ extern xpc_connection_t macws_xpc_connection_create_mach_service_raw(
     const char *, dispatch_queue_t, uint64_t)
     __asm("_xpc_connection_create_mach_service");
 
-#define MACWS_QUICKLOOK_SATELLITE_CONNECTION_SLOTS 32
-static _Atomic(uintptr_t) g_macws_quicklook_satellite_connections[
-    MACWS_QUICKLOOK_SATELLITE_CONNECTION_SLOTS];
-static atomic_uint g_macws_quicklook_satellite_connection_cursor;
-
-static void macws_track_quicklook_satellite_connection(
-        xpc_connection_t connection) {
-    if (!connection) return;
-    unsigned slot = atomic_fetch_add_explicit(
-        &g_macws_quicklook_satellite_connection_cursor, 1,
-        memory_order_relaxed) % MACWS_QUICKLOOK_SATELLITE_CONNECTION_SLOTS;
-    atomic_store_explicit(&g_macws_quicklook_satellite_connections[slot],
-                          (uintptr_t)connection, memory_order_release);
-}
-
-static bool macws_take_quicklook_satellite_connection(
-        xpc_connection_t connection) {
-    uintptr_t expected = (uintptr_t)connection;
-    if (!expected) return false;
-    for (unsigned slot = 0;
-         slot < MACWS_QUICKLOOK_SATELLITE_CONNECTION_SLOTS; slot++) {
-        uintptr_t candidate = expected;
-        if (atomic_compare_exchange_strong_explicit(
-                &g_macws_quicklook_satellite_connections[slot], &candidate,
-                0, memory_order_acq_rel, memory_order_acquire)) return true;
-    }
-    return false;
-}
-
 xpc_connection_t macws_xpc_connection_create_mach_service_early(
     const char *name, dispatch_queue_t targetq, uint64_t flags) {
     const char *originalName = name;
@@ -16578,7 +16428,7 @@ xpc_connection_t macws_xpc_connection_create_mach_service_early(
 //       -> xpc_connection_create_listener("com.apple.geod", targetq)
 //
 // The public name is already owned by iPadOS geod, while MacWS publishes the
-// unmodified Ventura protocol on GEOD_XPC_SERVICE_NEW.  Apply the same
+// unmodified Ventura protocol on MACWS_GEOD_XPC_SERVICE_NEW.  Apply the same
 // collision-free name translation used by every other bootstrap/XPC entry
 // point; listener queue, handler, activation and all request/reply objects stay
 // under stock GEODaemon control.
@@ -16623,48 +16473,11 @@ xpc_connection_t macws_xpc_connection_create_early(
             xpc_add_bundle(path, 2);
         }
     }
-    if (name && !strcmp(name, QUICKLOOK_SATELLITE_ORIG)) {
-        xpc_connection_t connection =
-            macws_xpc_connection_create_mach_service_raw(
-            QUICKLOOK_SATELLITE_NEW, targetq, 0);
-        macws_track_quicklook_satellite_connection(connection);
+    const MacWSServiceRoute *route = MacWSDesktopRoute(name);
+    if (route) {
+        xpc_connection_t connection = MacWSCreateServiceConnection(
+            route, targetq, macws_xpc_connection_create_mach_service_raw);
         return connection;
-    }
-    if (name && !strcmp(name, FRONTBOARD_SYSTEM_ORIG)) {
-        return macws_xpc_connection_create_mach_service_raw(
-            FRONTBOARD_SYSTEM_NEW, targetq, 0);
-    }
-    // Ventura normally runs ViewBridgeAuxiliary as a per-user XPC service.
-    // MacWS cannot launch that service through a setuid chroot proxy:
-    // runtime oslog on 2026-08-04 recorded libxpc terminating it with
-    // "running setugid(), which is not allowed".  A root launchd job starts
-    // the identical proxy without any credential transition and publishes
-    // this private Mach endpoint.  Preserve the ViewBridge wire protocol and
-    // change only how the endpoint is resolved.
-    if (name && !strcmp(name, VIEWBRIDGE_AUXILIARY_ORIG)) {
-        return macws_xpc_connection_create_mach_service_raw(
-            VIEWBRIDGE_AUXILIARY_NEW, targetq, 0);
-    }
-    // ExtensionFoundation normally activates extensionkitservice by its XPC
-    // bundle identifier.  Runtime routing evidence on 2026-08-04 showed that
-    // this unqualified request reached the already-running iPadOS service and
-    // returned zero identities even though Ventura LaunchServices could
-    // resolve Appearance's platform-1 record by identifier.  Route only this
-    // colliding service to the root Ventura listener; query objects and reply
-    // payloads remain the stock ExtensionFoundation protocol.
-    if (name && !strcmp(name, EXTENSIONKIT_SERVICE_ORIG)) {
-        return macws_xpc_connection_create_mach_service_raw(
-            EXTENSIONKIT_SERVICE_NEW, targetq, 0);
-    }
-    // HIServices is shipped as an XPCService, but a freestanding chroot
-    // proxy cannot preserve its per-process XPC domain across exec.  Starting
-    // that proxy as an ordinary launchd job without adapting xpc_main is also
-    // rejected verbatim by libxpc: "An XPC Service cannot be run directly."
-    // Route the unchanged HIServices wire protocol to the same root-owned
-    // private Mach-listener shape already used for ViewBridge/ExtensionKit.
-    if (name && !strcmp(name, HISERVICES_SERVICE_ORIG)) {
-        return macws_xpc_connection_create_mach_service_raw(
-            HISERVICES_SERVICE_NEW, targetq, 0);
     }
     // RE-confirmed by Ventura 13.4 authd.xpc's Info.plist and its actual
     // executable strings: Authorization clients connect to com.apple.authd.
@@ -16677,15 +16490,6 @@ xpc_connection_t macws_xpc_connection_create_early(
         return macws_xpc_connection_create_mach_service_raw(
             AUTHD_SERVICE_NEW, targetq, 0);
     }
-    // CarbonCore resolves its named-data helper with xpc_connection_create,
-    // not the Mach-service constructor used by lsd/IconServices. Route this
-    // early static-interpose entry point explicitly so Dock cannot cache a
-    // failed public XPC-bundle lookup before Metal_hooks installs its broader
-    // runtime name mapper.
-    if (name && !strcmp(name, "com.apple.carboncore.csnameddata")) {
-        return macws_xpc_connection_create_mach_service_raw(
-            "com.apple.macosbooter.carboncore.csnameddata", targetq, 0);
-    }
     // Dock's DockHelperConnection uses -[NSXPCConnection initWithServiceName:]
     // for the embedded Application-type XPC bundle.  The custom root launchd
     // domain cannot perform bundle activation, so route that one service-name
@@ -16694,7 +16498,7 @@ xpc_connection_t macws_xpc_connection_create_early(
     // popupWithMenu:...withReply: call goes through this connection, and the
     // missing reply leaves Dock's MenuGroup non-null so all later mouse events
     // intentionally take the early-exit path.
-    if (name && !strcmp(name, DOCK_HELPER_SERVICE_ORIG)) {
+    if (name && !strcmp(name, MACWS_DOCK_HELPER_SERVICE_ORIG)) {
         // Preserve XPC bundle activation here. DockHelper is an Application
         // service whose NSXPCListener main-queue contract is established by
         // xpcproxy; treating it as a freestanding Mach service delivers the
@@ -16703,14 +16507,7 @@ xpc_connection_t macws_xpc_connection_create_early(
         // raw chroot+exec transition, so the stock service consumes the
         // launchd-provided XPC context in the original task.
         macws_register_dock_helper_bundle_if_needed();
-        return xpc_connection_create(DOCK_HELPER_SERVICE_NEW, targetq);
-    }
-    // Ventura's GeoServices client resolves geod as a per-user XPC service.
-    // MacWS publishes the matching Ventura executable as a private launchd
-    // Mach service because the public name is already owned by iPadOS geod.
-    if (name && !strcmp(name, GEOD_XPC_SERVICE)) {
-        return macws_xpc_connection_create_mach_service_raw(
-            GEOD_XPC_SERVICE_NEW, targetq, 0);
+        return xpc_connection_create(MACWS_DOCK_HELPER_SERVICE_NEW, targetq);
     }
     return xpc_connection_create(name, targetq);
 }
@@ -16740,7 +16537,7 @@ extern void macws_xpc_connection_set_instance_raw(
 
 void macws_xpc_connection_set_instance_early(
         xpc_connection_t connection, const unsigned char instance[16]) {
-    if (macws_take_quicklook_satellite_connection(connection)) {
+    if (MacWSTakeSingletonActivation(connection)) {
         // Ventura declares QuickLookSatellite as _MultipleInstances and the
         // thumbnail agent assigns a fresh XPC-service instance UUID before it
         // resumes the connection. MacWS deliberately translates that launch
@@ -16850,27 +16647,26 @@ void macws_xpc_main(xpc_connection_handler_t handler) {
     const char *privateMachService = NULL;
     if (program && strcmp(program, "ViewBridgeAuxiliary") == 0 &&
         service && strcmp(service, "com.macwsguide.viewbridge") == 0) {
-        privateMachService = VIEWBRIDGE_AUXILIARY_NEW;
+        privateMachService = MACWS_VIEWBRIDGE_AUXILIARY_NEW;
     } else if (program && strcmp(program, "extensionkitservice") == 0 &&
                service &&
                strcmp(service, "com.macwsguide.extensionkit") == 0) {
-        privateMachService = EXTENSIONKIT_SERVICE_NEW;
+        privateMachService = MACWS_EXTENSIONKIT_SERVICE_NEW;
     } else if (program &&
                strcmp(program, "com.apple.hiservices-xpcservice") == 0 &&
                service && strcmp(service, "com.macwsguide.hiservices") == 0) {
-        privateMachService = HISERVICES_SERVICE_NEW;
+        privateMachService = MACWS_HISERVICES_SERVICE_NEW;
     } else if (program && strcmp(program, "csnameddatad") == 0 &&
                service &&
                strcmp(service, "com.macwsguide.csnameddatad") == 0) {
-        privateMachService =
-            "com.apple.macosbooter.carboncore.csnameddata";
+        privateMachService = MACWS_CSNAMEDDATA_NEW;
     } else if (program && strcmp(program, "authd") == 0 && service &&
                strcmp(service, "com.macwsguide.authd") == 0) {
         privateMachService = AUTHD_SERVICE_NEW;
     } else if (program && strcmp(program, "QuickLookSatellite") == 0 &&
                service && strcmp(service,
                     "com.macwsguide.quicklook-satellite") == 0) {
-        privateMachService = QUICKLOOK_SATELLITE_NEW;
+        privateMachService = MACWS_QUICKLOOK_SATELLITE_NEW;
         (void)macws_install_qlsatellite_connection_owner();
     }
     if (privateMachService && getuid() == 0 && geteuid() == 0) {
@@ -18810,6 +18606,8 @@ static struct macws_agx_t82_request
     g_macwsAgxT82Requests[MACWS_AGX_T82_REQUEST_CAP];
 static uint64_t g_macwsAgxT82RequestSequence;
 
+static int macws_fast_submit_is_enabled(void);
+
 static bool macws_agx_life_diagnostics_enabled(void) {
     static _Atomic int cached = -1;
     int value = atomic_load_explicit(&cached, memory_order_acquire);
@@ -18818,7 +18616,7 @@ static bool macws_agx_life_diagnostics_enabled(void) {
             getenv("MACWS_AGX_LIFE_VERBOSE") != NULL ||
             macws_iogpu_error_diag_enabled() ||
             macws_submit_ring_enabled() ||
-            access("/tmp/macws_submit_fast_ring", F_OK) == 0;
+            macws_fast_submit_is_enabled();
         atomic_store_explicit(&cached, value, memory_order_release);
     }
     return value != 0;
@@ -19841,6 +19639,17 @@ static void macws_install_quartzcore_frame_info_hook(
 
     g_macws_qc_frame_info_abi = abi;
     g_macws_quartzcore_header = (uintptr_t)header;
+    int permit_rc = macws_register_hook_permit(header, abi->uuid,
+        abi->enableTagListOffset, abi->enablePrologue);
+    if (permit_rc != 0) {
+        fprintf(stderr,
+            "#### IOMFB CANCEL-COMPLETION QuartzCore observer skipped: "
+            "permit refused rc=%d\n", permit_rc);
+        g_macws_qc_frame_info_abi = NULL;
+        g_macws_quartzcore_header = 0;
+        atomic_store(&installed, 0);
+        return;
+    }
     MSHookFunction(target, (void *)macws_enable_frame_info_tag_list,
         (void **)&g_macws_orig_enable_frame_info_tag_list);
     fprintf(stderr,
@@ -19965,6 +19774,17 @@ static void macws_install_quartzcore_coexist_pacing_hooks(
         return;
     }
 
+    int permit_begin = macws_register_hook_permit(header, abi->uuid,
+        abi->beginSkylightUpdateOffset, abi->beginPrologue);
+    int permit_finish = macws_register_hook_permit(header, abi->uuid,
+        abi->finishSkylightUpdateOffset, abi->finishPrologue);
+    if (permit_begin != 0 || permit_finish != 0) {
+        fprintf(stderr,
+            "#### COEXIST pre-lock pacing skipped: permit refused "
+            "begin=%d finish=%d\n", permit_begin, permit_finish);
+        atomic_store_explicit(&installed, 0, memory_order_release);
+        return;
+    }
     MSHookFunction(begin_target,
         (void *)macws_iomfbserver_begin_skylight_update,
         (void **)&g_macws_orig_iomfbserver_begin_skylight_update);
@@ -22473,7 +22293,7 @@ void macws_dump_fast_agx_submit_serial(const char *reason,
     unsigned active = atomic_load_explicit(
         &g_macws_fast_submit_active, memory_order_acquire);
     if (active != 0) {
-        fprintf(stderr,
+        dprintf(STDERR_FILENO,
             "#### AGX_FAST_RING freeze timed out reason=%s active=%u "
             "waited_ms=%u; refusing a racy payload dump\n",
             reason ?: "(nil)", active, waits);
@@ -22516,7 +22336,7 @@ void macws_dump_fast_agx_submit_serial(const char *reason,
     snprintf(directory, sizeof(directory),
              "/tmp/macws_fast_submit_error_%d_%u", getpid(), dump);
     if (mkdir(directory, 0700) != 0 && errno != EEXIST) {
-        fprintf(stderr,
+        dprintf(STDERR_FILENO,
             "#### AGX_FAST_RING dump mkdir failed path=%s errno=%d\n",
             directory, errno);
         return;
@@ -22605,7 +22425,7 @@ void macws_dump_fast_agx_submit_serial(const char *reason,
     macws_agx_life_dump_snapshot(directory,
         matched_entry ? matched_entry->commands : NULL,
         matched_entry ? matched_entry->commands_saved : 0);
-    fprintf(stderr,
+    dprintf(STDERR_FILENO,
         "#### AGX_FAST_RING dumped reason=%s commandBuffer=%p "
         "requested=%llu matched=%llu entries=%u byteEntries=%u "
         "range=%llu..%llu path=%s\n",
@@ -23200,12 +23020,12 @@ static BOOL macws_agx_fragment_entry_length(
         return NO;
     uint32_t resource_count = *(uint32_t *)(entry + 0x18);
     uint32_t group_count = *(uint32_t *)(entry + 0x1c);
-    if (group_count > 64 ||
-        (size_t)group_count > (SIZE_MAX - 0x20) / 0x40)
+    // CS2 submit 13020 had two 65-group entries with 385 and 386
+    // resources. Bound the walk by the enclosing list bytes and validate
+    // every group's resource count before translating any command.
+    if ((size_t)group_count > (available - 0x20) / 0x40)
         return NO;
     size_t length = 0x20 + (size_t)group_count * 0x40;
-    if (length > available)
-        return NO;
 
     uint32_t decoded_resources = 0;
     for (uint32_t group = 0; group < group_count; group++) {
@@ -23819,7 +23639,9 @@ static unsigned macws_translate_agx_segment_list_records(
         *(uint32_t *)(commands + 0x30) == 0x30 &&
         *(uint32_t *)(commands + 0x34) == 2;
     BOOL direct_trailerless_compute = direct_list && count == 1 &&
-        MacWSAGXIsTrailerlessCompute(commands, total);
+        MacWSAGXIsTrailerlessComputeWithOpcodeZero(
+            commands, total, macws_agx_opcode_zero_compat_enabled(),
+            macws_cs2_trailerless_compute_enabled());
     BOOL direct_mode2_resource_compute = direct_list && count == 1 &&
         MacWSAGXIsMode2ComputeWithResourceTrailer(commands, total);
     // Runtime-confirmed by VS Code 1.130 Aquarium submit serial 155 on
@@ -24570,7 +24392,9 @@ static unsigned macws_translate_agx_segment_list_records(
             subtype3_all_ones_resource_family ||
             subtype3_stray_resource_compat;
         BOOL trailerless_compute = (fragmented_list || structured_compute_list) &&
-            MacWSAGXIsTrailerlessCompute(record, span);
+            MacWSAGXIsTrailerlessComputeWithOpcodeZero(
+                record, span, macws_agx_opcode_zero_compat_enabled(),
+                macws_cs2_trailerless_compute_enabled());
         if (!subtype1_anchors && !subtype2_anchors && !subtype3_anchors &&
             !subtype3_mode2_resource_compute &&
             !subtype3_ue4_resource_anchors &&
@@ -24725,7 +24549,8 @@ macws_inspect_agx_submit(const uint64_t *in, uint32_t inCnt,
                          int allow_fix, int verbose_requested) {
     struct macws_submit_diag_result result = {0};
     int diagnostics = macws_runtime_diagnostics_enabled() || verbose_requested;
-    if (diagnostics) {
+    int capture_submit = diagnostics || macws_fast_submit_is_enabled();
+    if (capture_submit) {
         result.sequence =
             atomic_fetch_add(&g_macws_submit_diag_sequence, 1) + 1;
     }
@@ -24903,7 +24728,7 @@ macws_inspect_agx_submit(const uint64_t *in, uint32_t inCnt,
         unsigned fixed_before_descriptor = result.fixed;
         struct macws_fast_submit_token fast_ring_token = {0};
         struct macws_submit_ring_token ring_token = {0};
-        if (diagnostics) {
+        if (capture_submit) {
             fast_ring_token = macws_fast_submit_begin(
                 result.sequence, descriptor_index, (uintptr_t)descriptor,
                 (uintptr_t)self, (uintptr_t)state);
@@ -25328,7 +25153,7 @@ macws_inspect_agx_submit(const uint64_t *in, uint32_t inCnt,
             }
             off += end_offset;
         }
-        if (diagnostics) {
+        if (capture_submit) {
             macws_submit_ring_finish(ring_token,
                 result.fixed - fixed_before_descriptor,
                 commands, total,
@@ -26455,7 +26280,8 @@ IOReturn IOConnectCallMethod_new(io_connect_t client, uint32_t selector, const u
     // fail with MTL 0x102 in an ordinary VNC run.  Inspection is still needed
     // to prove all structural anchors before translating, but deep dumps are
     // emitted only when their own sentinel is present.
-    if (submit_diag_active || submit_fix_active) {
+    if (submit_diag_active || submit_fix_active ||
+        (translated_agx_submit && macws_fast_submit_is_enabled())) {
         submit_diag = macws_inspect_agx_submit(
             in, inCnt, inStruct, inStructCnt,
             submit_fix_active, submit_diag_active);
@@ -27897,6 +27723,8 @@ DYLD_INTERPOSE(vproc_swap_string_new, vproc_swap_string);
 DYLD_INTERPOSE(macws_confstr_new, confstr);
 DYLD_INTERPOSE(macws_getpwuid, getpwuid);
 DYLD_INTERPOSE(macws_getpwnam, getpwnam);
+DYLD_INTERPOSE(macws_getpwuid_r, getpwuid_r);
+DYLD_INTERPOSE(macws_getpwnam_r, getpwnam_r);
 
 // XPC-borrow the AGX io_connect_t from macwsallocd. The helper is iOS-Apple-
 // signed-equivalent so the kernel runs the full privileged UC-init (sets

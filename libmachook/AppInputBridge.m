@@ -33,15 +33,22 @@
 #import <xpc/xpc.h>
 #import <notify.h>
 
+#import "macws_app_input_route.h"
 #import "macws_control_protocol.h"
 #import "macws_dock_expose_notify.h"
 #import "macws_host_protocol.h"
+#include "macws_game_buttons.h"
 #import "macws_power_lifecycle.h"
 #import "macws_menu_protocol.h"
 #import "macws_stream_protocol.h"
 #import "macws_text_input.h"
+#include "macws_user_app_path.h"
 #import "macws_window_configuration.h"
-#import "MacWSCatalystInputPolicy.h"
+#import "Compatibility/MacWSScrollInputPolicy.h"
+#import "Compatibility/MacWSPackageFonts.h"
+#import "Compatibility/MacWSDocumentOpen.h"
+#import "Compatibility/MacWSWorkspaceReopen.h"
+#include "Compatibility/MacWSProcessEnvironment.h"
 #import "MacWSInputLatency.h"
 
 // The Theos target uses an iPhoneOS SDK, which omits these macOS declarations
@@ -806,6 +813,11 @@ static BOOL MacWSAppInputRFBTrackingActive;
 // NSEvent.pressedMouseButtons bit(s) represented by the one atomic gesture
 // currently dispatched through AppKit (left=1, right=2).
 static NSUInteger MacWSAppInputRFBTrackingButtons;
+// Actual held state received on the ABI-10 exact game route. Unlike an
+// atomic desktop gesture it survives sendEvent: and button-free motion.
+static _Atomic(uint32_t) MacWSAppInputGameButtons;
+static uint32_t MacWSAppInputGameButtonsWindow;
+
 // CoreDrag does not consume NSEvents appended to NSApplication's queue.  Its
 // Ventura source-drag loop installs NSCoreDragCGEventInputProc and then waits
 // in CoreDragStartDragging, so only the process's real CGS event stream can
@@ -1505,6 +1517,7 @@ static uint32_t MacWSAppInputGestureBaseWindowNumber;
 // corresponding AppKit session balanced across the finger -> momentum split.
 // Main-thread only.
 static CFTypeRef MacWSAppInputScrollSessionWindow;
+static MacWSChromiumScrollSession MacWSAppInputChromiumScroll;
 static uint64_t MacWSAppInputScrollSessionGeneration;
 // Main-thread-only diagnostic witness for whether the real hit NSControl
 // changed state after AppKit dispatch. It is observational: no setter/action
@@ -3202,6 +3215,7 @@ static void MacWSEndAppInputScrollSession(void) {
     }
     CFTypeRef previous = MacWSAppInputScrollSessionWindow;
     MacWSAppInputScrollSessionWindow = NULL;
+    MacWSAppInputChromiumScroll = (MacWSChromiumScrollSession){0};
     if (previous) CFRelease(previous);
 }
 
@@ -3536,7 +3550,8 @@ static BOOL MacWSPrepareDirectKeyPostLocked(
 static NSUInteger MacWSAppInputPressedMouseButtons(id self, SEL command) {
     NSUInteger originalButtons = MacWSOriginalPressedMouseButtons
         ? MacWSOriginalPressedMouseButtons(self, command) : 0;
-    NSUInteger buttons = originalButtons;
+    NSUInteger buttons = originalButtons | atomic_load_explicit(
+        &MacWSAppInputGameButtons, memory_order_acquire);
     // RE-confirmed in the macOS 13.4 AppKit actually loaded on the device:
     // NSControlTrackMouse+668 calls +[NSEvent pressedMouseButtons], and
     // +672..720 immediately invokes _controlStopTracking when bit 0 is clear,
@@ -4048,6 +4063,7 @@ static void MacWSInstallWorkspaceOpenWitness(void) {
         ? object_getClass(sharedWorkspace) : (Class)workspaceClass;
     if (!implementationClass) return;
 
+    MacWSInstallWorkspaceReopen(implementationClass);
     if (finder) {
         Class seamlessDelegate = objc_getClass("TSeamlessOpenerDelegate");
         SEL seamlessFailure = sel_registerName(
@@ -4187,18 +4203,38 @@ static const char *MacWSAppInputProgramName(void) {
     return basename;
 }
 
-static BOOL MacWSAppInputIsTopLevelSteamBrowser(void) {
-    const char *program = MacWSAppInputProgramName();
-    if (!program || strcmp(program, "Steam Helper") != 0) return NO;
+static BOOL MacWSAppInputHasChildRole(void) {
     int *argumentCount = _NSGetArgc();
     char ***argumentVector = _NSGetArgv();
     int count = argumentCount ? *argumentCount : 0;
     char **arguments = argumentVector ? *argumentVector : NULL;
     for (int index = 1; arguments && index < count; index++) {
-        if (arguments[index] && !strncmp(arguments[index], "--type=", 7))
-            return NO;
+        if (arguments[index] && (!strncmp(arguments[index], "--type=", 7) ||
+            !strcmp(arguments[index], "--type"))) return YES;
     }
-    return YES;
+    return NO;
+}
+
+// A name like "HTML Renderer" can be a user-facing editor. Only reconsider
+// such names for the actual main executable of a top-level user app. The
+// normal main-queue install retry waits for AppKit to create NSApp. Never
+// call sharedApplication to establish eligibility in a background helper.
+static BOOL MacWSAppInputHasApplicationOwner(const char *path) {
+    if (getuid() != 501 || geteuid() != 501 || !pthread_main_np()) return NO;
+    const char *exe = MacWSUserAppExecutable(path, NULL);
+    if (!exe) return NO;
+    void **app = (void **)dlsym(RTLD_DEFAULT, "NSApp");
+    if (!app || !*app) return NO;
+    @autoreleasepool {
+        id bundle = [objc_getClass("NSBundle") mainBundle];
+        id declared = [bundle objectForInfoDictionaryKey:MacWSRuntimeString("CFBundleExecutable")];
+        id type = [bundle objectForInfoDictionaryKey:MacWSRuntimeString("CFBundlePackageType")];
+        id background = [bundle objectForInfoDictionaryKey:MacWSRuntimeString("LSBackgroundOnly")];
+        if (background && (![background respondsToSelector:@selector(boolValue)] ||
+                           [background boolValue])) return NO;
+        return [MacWSRuntimeString("APPL") isEqual:type] &&
+               [MacWSRuntimeString(exe) isEqual:declared];
+    }
 }
 
 static BOOL MacWSAppInputSupportedProcess(void) {
@@ -4216,8 +4252,12 @@ static BOOL MacWSAppInputSupportedProcess(void) {
     // loose CLI binaries also avoids the forty delayed install retries.
     char executablePath[PATH_MAX] = {0};
     uint32_t executableCapacity = (uint32_t)sizeof(executablePath);
-    if (_NSGetExecutablePath(executablePath, &executableCapacity) != 0 ||
-        !strstr(executablePath, ".app/Contents/MacOS/")) return NO;
+    if (_NSGetExecutablePath(executablePath, &executableCapacity) != 0) return NO;
+    // Preserve existing workspace and nested helper routes. Only a top-level
+    // user application can additionally use a mixed-case bundle extension.
+    if (!strstr(executablePath, ".app/Contents/MacOS/") &&
+        (getuid() != 501 || geteuid() != 501 || !MacWSUserAppExecutable(executablePath, NULL)))
+        return NO;
     // A finite application-name allowlist cannot cover Finder panels, menu
     // extras, newly installed GUI applications, or future Electron shells.
     // Install in every real AppKit application.  Chromium helpers are kept
@@ -4239,14 +4279,16 @@ static BOOL MacWSAppInputSupportedProcess(void) {
     // carry a Chromium --type= role.  Treat only the role-less AppKit owner as
     // an input endpoint; otherwise macPad can display its real window yet has
     // no process-local socket with which to activate or click it.
-    BOOL topLevelSteamBrowser = MacWSAppInputIsTopLevelSteamBrowser();
-    if ((strstr(program, "Helper") && !topLevelSteamBrowser) ||
-        strstr(program, "Renderer") ||
-        strstr(program, "GPU") || strcmp(program, "WindowServer") == 0 ||
+    if (strcmp(program, "WindowServer") == 0 ||
         strstr(program, "OSXvnc") || strcmp(program, "launchservicesd") == 0 ||
         strcmp(program, "macwsdisplayd") == 0 ||
         strcmp(program, "macwsinteropd") == 0)
         return NO;
+    if (strstr(program, "Helper") || strstr(program, "Renderer") || strstr(program, "GPU")) {
+        if (MacWSAppInputHasChildRole()) return NO;
+        return !strcmp(program, "Steam Helper") ||
+               MacWSAppInputHasApplicationOwner(executablePath);
+    }
     return YES;
 }
 
@@ -4689,6 +4731,7 @@ static NSUInteger MacWSNSEventType(MacWSInputKind kind) {
         case MacWSInputKindOpenDocuments:
         case MacWSInputKindPerformQuit:
         case MacWSInputKindRelativePointer:
+        case MacWSInputKindGameButtons:
         case MacWSInputKindConfigureWindow:
         case MacWSInputKindCloseWindow:
         case MacWSInputKindCreateInitialWindow:
@@ -5103,37 +5146,31 @@ static BOOL MacWSCancelActiveMenuForEscape(id application,
 }
 
 static BOOL MacWSInputRecordIsValid(const MacWSInputRecord *record) {
-    if (record->magic != MACWS_INPUT_MAGIC ||
-        !MacWSInputVersionSupportsKind(record->version, record->kind) ||
-        record->targetPID != getpid() ||
-        record->frameWidth == 0 || record->frameHeight == 0 ||
-        record->source > MacWSInputSourceMax ||
-        !isfinite(record->x) || !isfinite(record->y) ||
-        !isfinite(record->altitude) || !isfinite(record->azimuth) ||
-        !isfinite(record->tiltX) || !isfinite(record->tiltY) ||
-        record->tiltX < -1.0f || record->tiltX > 1.0f ||
-        record->tiltY < -1.0f || record->tiltY > 1.0f) return NO;
+    // Identity/envelope invariants live in the shared pure contract so the
+    // exact-PID/exact-window/global-surface rules can be exercised without
+    // AppKit or a device. Kind-specific payload checks follow below.
+    int route = MacWSAppInputRouteClassify(
+        record, (int32_t)getpid(),
+        MacWSAppInputIsDockEndpoint() != NO, NULL);
+    if (!MacWSAppInputRouteAccepted(route)) return NO;
     if (record->kind == MacWSInputKindConfigureWindow) {
-        return MacWSInputWindowIDForScene(record->sceneID) != 0 &&
-            record->x >= 64.0f && record->y >= 64.0f &&
+        return record->x >= 64.0f && record->y >= 64.0f &&
             record->x <= MACWS_STREAM_MAX_DIMENSION &&
             record->y <= MACWS_STREAM_MAX_DIMENSION &&
             isfinite(record->pressure) &&
             record->pressure >= 0.5f && record->pressure <= 4.0f;
     }
-    if (record->kind == MacWSInputKindCloseWindow) {
-        return MacWSInputWindowIDForScene(record->sceneID) != 0;
-    }
+    if (record->kind == MacWSInputKindCloseWindow) return YES;
     if (record->kind == MacWSInputKindCreateInitialWindow) return YES;
     if (record->kind == MacWSInputKindReopenApplication) return YES;
     if (record->kind == MacWSInputKindOpenDocuments)
         return record->sceneID != 0;
     if (record->kind == MacWSInputKindPerformQuit) return YES;
+    if (record->kind == MacWSInputKindGameButtons)
+        return MacWSGameButtonRecordValid(record);
     if (record->kind == MacWSInputKindRelativePointer) {
-        return MacWSInputWindowIDForScene(record->sceneID) != 0 &&
-            (record->source == MacWSInputSourceIndirectPointer ||
-             record->source == MacWSInputSourceFinger) &&
-            (record->flags & MacWSInputFlagGlobalSystemSurface) == 0 &&
+        return (record->source == MacWSInputSourceIndirectPointer ||
+                record->source == MacWSInputSourceFinger) &&
             isfinite(record->pressure) && isfinite(record->altitude) &&
             fabsf(record->pressure) <= 4096.0f &&
             fabsf(record->altitude) <= 4096.0f &&
@@ -5168,9 +5205,7 @@ static BOOL MacWSInputRecordIsValid(const MacWSInputRecord *record) {
         uint16_t phase = record->flags &
             (MacWSInputFlagGestureBegan | MacWSInputFlagGestureChanged |
              MacWSInputFlagGestureEnded | MacWSInputFlagGestureCancelled);
-        if (!MacWSAppInputIsDockEndpoint() ||
-            (record->flags & MacWSInputFlagGlobalSystemSurface) == 0 ||
-            (record->buttons != MacWSSystemGestureAxisHorizontal &&
+        if ((record->buttons != MacWSSystemGestureAxisHorizontal &&
              record->buttons != MacWSSystemGestureAxisVertical) ||
             record->contactID == 0 || !isfinite(record->pressure) ||
             fabsf(record->pressure) > 2.0f ||
@@ -5643,8 +5678,12 @@ static id MacWSCreateAppRelativePointerEvent(Class eventClass,
                                              CGPoint screenPoint,
                                              CGPoint windowPoint,
                                              CGRect screenFrame,
-                                             NSInteger windowNumber) {
+                                             NSInteger windowNumber,
+                                             uint32_t eventType,
+                                             uint32_t mouseButton) {
     static MacWSCreateMouseCGEvent createMouse;
+    static MacWSSetCGEventLocation setLocation;
+    static MacWSGetCGEventLocation getLocation;
     static MacWSSetCGEventFlags setFlags;
     static MacWSSetCGEventTimestamp setTimestamp;
     static MacWSSetCGEventIntegerField setInteger;
@@ -5652,6 +5691,10 @@ static id MacWSCreateAppRelativePointerEvent(Class eventClass,
     dispatch_once(&onceToken, ^{
         createMouse = (MacWSCreateMouseCGEvent)dlsym(
             RTLD_DEFAULT, "CGEventCreateMouseEvent");
+        setLocation = (MacWSSetCGEventLocation)dlsym(
+            RTLD_DEFAULT, "CGEventSetLocation");
+        getLocation = (MacWSGetCGEventLocation)dlsym(
+            RTLD_DEFAULT, "CGEventGetLocation");
         setFlags = (MacWSSetCGEventFlags)dlsym(
             RTLD_DEFAULT, "CGEventSetFlags");
         setTimestamp = (MacWSSetCGEventTimestamp)dlsym(
@@ -5661,26 +5704,32 @@ static id MacWSCreateAppRelativePointerEvent(Class eventClass,
     });
     SEL eventWithCGEvent = sel_registerName("eventWithCGEvent:");
     if (!eventClass || !window || windowNumber <= 0 || !createMouse ||
+        !setLocation || !getLocation ||
         !setInteger || !class_respondsToSelector(
             object_getClass(eventClass), eventWithCGEvent)) return nil;
 
-    CGPoint cgPoint = {
+    CGPoint cgScreenPoint = {
         screenPoint.x,
         screenFrame.origin.y + screenFrame.size.height - screenPoint.y,
     };
+    // Runtime-confirmed on Ventura's hidden SDL3Window: CG location was
+    // (341.5,256), but AppKit's CGS window conversion produced (-1,1025)
+    // instead of local (341.5,768). Initialize in local coordinates without
+    // field 51's CGS lookup, as the exact-window scroll factory does. Attach
+    // the validated NSWindow below, then restore the backing CGEvent's global
+    // coordinates. Do not overwrite NSEvent's point or waive its validation.
+    CGPoint cgPoint = {windowPoint.x,
+        screenFrame.origin.y + screenFrame.size.height - windowPoint.y};
     MacWSCGEventRef cgEvent = createMouse(
-        NULL, 5 /* kCGEventMouseMoved */, cgPoint, 0);
+        NULL, eventType, cgPoint, mouseButton);
     if (!cgEvent) return nil;
     setInteger(cgEvent, 4 /* kCGMouseEventDeltaX */,
                (int64_t)llround(record.pressure));
     setInteger(cgEvent, 5 /* kCGMouseEventDeltaY */,
                (int64_t)llround(record.altitude));
-    setInteger(cgEvent, 51 /* AppKit window number */, windowNumber);
-    setInteger(cgEvent, 91 /* kCGMouseEventWindowUnderMousePointer */,
-               windowNumber);
-    setInteger(cgEvent,
-               92 /* ...WindowUnderMousePointerThatCanHandleThisEvent */,
-               windowNumber);
+    setInteger(cgEvent, 51 /* no CGS coordinate conversion */, 0);
+    if (eventType >= 1 && eventType <= 4)
+        setInteger(cgEvent, 1 /* one physical click */, 1);
     if (setFlags) setFlags(cgEvent,
         MacWSInputModifiersForScene(record.sceneID));
     if (setTimestamp && record.timestamp > 0.0)
@@ -5710,6 +5759,15 @@ static id MacWSCreateAppRelativePointerEvent(Class eventClass,
     memcpy((uint8_t *)(void *)event + windowNumberOffset,
            &windowNumber, sizeof(windowNumber));
 
+    MacWSCGEventRef backing = (MacWSCGEventRef)((MacWSMsgID)objc_msgSend)(
+        event, sel_registerName("CGEvent"));
+    if (!backing) return nil;
+    setLocation(backing, cgScreenPoint);
+    setInteger(backing, 51, windowNumber);
+    setInteger(backing, 91, windowNumber);
+    setInteger(backing, 92, windowNumber);
+    CGPoint observedCG = getLocation(backing);
+
     id observedWindow = ((MacWSMsgID)objc_msgSend)(
         event, sel_registerName("window"));
     NSInteger observedWindowNumber = ((MacWSMsgInteger)objc_msgSend)(
@@ -5722,6 +5780,9 @@ static id MacWSCreateAppRelativePointerEvent(Class eventClass,
         event, sel_registerName("deltaY"));
     BOOL equivalent = observedWindow == window &&
         observedWindowNumber == windowNumber &&
+        isfinite(observedCG.x) && isfinite(observedCG.y) &&
+        fabs(observedCG.x - cgScreenPoint.x) <= 0.5 &&
+        fabs(observedCG.y - cgScreenPoint.y) <= 0.5 &&
         isfinite(observedPoint.x) && isfinite(observedPoint.y) &&
         fabs(observedPoint.x - windowPoint.x) <= 2.0 &&
         fabs(observedPoint.y - windowPoint.y) <= 2.0 &&
@@ -5747,6 +5808,7 @@ static id MacWSCreateAppRelativePointerEvent(Class eventClass,
     }
     return equivalent ? event : nil;
 }
+
 
 // System pointer owner for the native Host. A process-local NSEvent reaches
 // ordinary NSViews but never enters HIToolbox's Carbon menu chain. Runtime A/B
@@ -5981,25 +6043,6 @@ static BOOL MacWSWindowPointRequiresSystemScroll(id window,
     return hasNativeAppKitTarget;
 }
 
-static BOOL MacWSWindowPointUsesProcessLocalPreciseScroll(
-        id window, CGPoint windowPoint) {
-    if (MacWSCatalystWindowUsesProcessLocalInputAtPoint(
-            window, windowPoint)) return YES;
-    Class electronWindowClass = objc_getClass("ElectronNSWindow");
-    return window && electronWindowClass &&
-        ((MacWSMsgBoolID)objc_msgSend)(
-            window, sel_registerName("isKindOfClass:"),
-            (id)electronWindowClass);
-}
-
-static BOOL MacWSWindowUsesElectronPreciseScroll(id window) {
-    Class electronWindowClass = objc_getClass("ElectronNSWindow");
-    return window && electronWindowClass &&
-        ((MacWSMsgBoolID)objc_msgSend)(
-            window, sel_registerName("isKindOfClass:"),
-            (id)electronWindowClass);
-}
-
 // CGEventPost of a pixel-unit event is the ideal route and is exactly what the
 // installed OSXvnc binary uses. Runtime on VSCode PID 64433 nevertheless
 // proved that Electron's target process can construct/post that event while
@@ -6039,8 +6082,7 @@ static BOOL MacWSPostSystemScrollEvent(
     // VSCode. The existing generic Catalyst policy identifies only the client
     // area, so title bars and every native AppKit window retain the proven
     // WindowServer route while Catalyst receives the precise pixel NSEvent.
-    if (MacWSWindowPointUsesProcessLocalPreciseScroll(
-            window, windowPoint)) return NO;
+    // The caller has already excluded process-local routes.
     if (!window) return NO;
     static MacWSPostLegacyScrollEvent postScroll;
     static dispatch_once_t onceToken;
@@ -9273,7 +9315,10 @@ static BOOL MacWSMainBundleUsesFullscreenCanvasPresentation(void) {
     return [identifier isEqualToString:
                 MacWSRuntimeString("com.annapurnainteractive.Stray")] ||
         [identifier isEqualToString:
-                MacWSRuntimeString("com.The-Fun-Pimps.7-Days-To-Die")];
+                MacWSRuntimeString("com.The-Fun-Pimps.7-Days-To-Die")] ||
+        ([identifier isEqualToString:
+                MacWSRuntimeString("local.cs2metal.macpad")] &&
+         strcmp(getprogname(), "cs2") == 0);
 }
 
 static NSSet *MacWSVisibleWindowNumberSnapshot(id application) {
@@ -9445,7 +9490,9 @@ static NSArray<NSString *> *MacWSCopyValidatedOpenDocumentPaths(
 }
 
 static BOOL MacWSWriteOpenDocumentAck(MacWSInputRecord record,
-                                      uint32_t acceptedCount) {
+                                      uint32_t acceptedCount,
+                                      NSTimeInterval deadline) {
+    if (NSProcessInfo.processInfo.systemUptime >= deadline) return NO;
     char sidecar[PATH_MAX] = {0};
     char ack[PATH_MAX] = {0};
     MacWSOpenDocumentPaths(record, sidecar, sizeof(sidecar), ack,
@@ -9481,6 +9528,9 @@ static BOOL MacWSWriteOpenDocumentAck(MacWSInputRecord record,
     }
     if (written && fsync(descriptor) != 0) written = NO;
     if (close(descriptor) != 0) written = NO;
+    // Activation and file I/O can both run past the caller's deadline.
+    // Keep the reply private until this final publication check.
+    if (written && NSProcessInfo.processInfo.systemUptime >= deadline) written = NO;
     if (written && rename(temporary, ack) != 0) written = NO;
     if (!written) (void)unlink(temporary);
     return written;
@@ -9527,105 +9577,62 @@ static void MacWSHandleOpenDocuments(MacWSInputRecord record,
         fflush(stderr);
     }
 
-    // hostd has already decoded and independently validated the paths that
-    // LaunchServices would normally carry in its AppleEvent. Deliver them to
-    // the target's real NSApplicationDelegate document-open boundary. This is
-    // important for Electron: runtime introspection on the actual VS Code
-    // process (2026-09-07) found that ElectronApplicationDelegate implements
-    // only -application:openFile: (B32@0:8@16@24). Calling AppKit's private
-    // _handleAEOpenDocumentsForURLs: returned noErr without invoking that
-    // delegate and left the Welcome page unchanged.
     id delegate = ((MacWSMsgID)objc_msgSend)(
         application, sel_registerName("delegate"));
-    SEL openURLs = sel_registerName("application:openURLs:");
-    SEL openFiles = sel_registerName("application:openFiles:");
-    SEL openFile = sel_registerName("application:openFile:");
-    const char *handlerName = "unavailable";
-    BOOL supported = urls.count == paths.count;
-    BOOL accepted = NO;
-    int status = INT_MIN;
-    if (supported && delegate && [delegate respondsToSelector:openURLs]) {
-        ((MacWSMsgVoidIDID)objc_msgSend)(
-            delegate, openURLs, application, urls);
-        handlerName = "delegate.application:openURLs:";
-        accepted = YES;
-        status = 0;
-    } else if (supported && delegate &&
-               [delegate respondsToSelector:openFiles]) {
-        ((MacWSMsgVoidIDID)objc_msgSend)(
-            delegate, openFiles, application, paths);
-        handlerName = "delegate.application:openFiles:";
-        accepted = YES;
-        status = 0;
-    } else if (supported && delegate &&
-               [delegate respondsToSelector:openFile]) {
-        accepted = YES;
-        for (NSString *path in paths) {
-            if (!((MacWSMsgBoolIDID)objc_msgSend)(
-                    delegate, openFile, application, path))
-                accepted = NO;
-        }
-        handlerName = "delegate.application:openFile:";
-        status = accepted ? 0 : -1;
-    } else {
-        // Runtime-enumerated from the actual Ventura 13.4 AppKit image on the
-        // device (2026-09-07): this method has type s24@0:8@16 and is the
-        // post-AppleEvent URL entry used by document-based applications.
-        SEL handleOpen = sel_registerName(
-            "_handleAEOpenDocumentsForURLs:");
-        supported = supported &&
-            [application respondsToSelector:handleOpen];
-        int16_t appKitStatus = supported
-            ? ((int16_t (*)(id, SEL, id))objc_msgSend)(
-                application, handleOpen, urls)
-            : INT16_MIN;
-        handlerName = supported
-            ? "_handleAEOpenDocumentsForURLs:" : "unavailable";
-        status = appKitStatus;
-        accepted = supported && appKitStatus == 0;
-    }
-    BOOL activationRequested = NO;
-    if (accepted) {
-        // The original Finder LaunchServices transaction is an activating
-        // document open.  Our typed bridge already preserves the target's
-        // real NSApplicationDelegate boundary, but previously omitted that
-        // second half of the transaction.  Runtime witness on 2026-09-07:
-        // Preview pid 39009 accepted the PDF and renamed its live window 277,
-        // while Host received no frontmost-catalog transition and its iPadOS
-        // Scene stayed behind Maps.  Ask the target's real NSApplication to
-        // activate only after its delegate accepted the document; AppKit and
-        // WindowServer still decide which existing/new document window orders
-        // front, and no window is synthesized here.
-        SEL activate = sel_registerName("activateIgnoringOtherApps:");
-        if (((MacWSMsgBoolSEL)objc_msgSend)(
-                application, sel_registerName("respondsToSelector:"),
-                activate)) {
-            ((MacWSMsgVoidBool)objc_msgSend)(
-                application, activate, YES);
-            activationRequested = YES;
-        }
-    }
-    BOOL acknowledged = accepted && MacWSWriteOpenDocumentAck(
-        record, (uint32_t)urls.count);
-    fprintf(stderr,
-        "#### APP-INPUT OPEN-DOCUMENTS pid=%d nonce=%016llx count=%lu "
-        "urls=%lu handler=%s status=%d activation=%s ack=%s\n",
-        getpid(), (unsigned long long)record.sceneID,
-        (unsigned long)paths.count, (unsigned long)urls.count,
-        handlerName, status, activationRequested ? "requested" : "none",
-        acknowledged ? "written" : "failed");
-    fflush(stderr);
-    if (accepted) {
-        for (NSNumber *delay in @[@250, @1000]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         delay.longLongValue * NSEC_PER_MSEC),
-                           dispatch_get_main_queue(), ^{
-                MacWSPublishWindowMetrics();
-                MacWSNotifyDisplayCatalogChanged('o');
-            });
-        }
-    }
+    NSUInteger count = paths.count;
     [paths release];
+    // Older hostd builds sent no timestamp. Bound those requests locally.
+    NSTimeInterval deadline = (record.timestamp > 0.0
+        ? record.timestamp : NSProcessInfo.processInfo.systemUptime) + MACWS_DOCUMENT_REPLY_SECONDS;
+    if (NSProcessInfo.processInfo.systemUptime >= deadline) return;
+    MacWSDocumentResult finish = ^(BOOL accepted, const char *handlerName, int status) {
+        // A user can leave an open dialog up past hostd's deadline. Never
+        // resurrect the old request, steal focus or leave a late ACK behind.
+        if (NSProcessInfo.processInfo.systemUptime >= deadline) return;
+        BOOL activationRequested = NO;
+        if (accepted) {
+            // The original Finder LaunchServices transaction is an activating
+            // document open.  Our typed bridge already preserves the target's
+            // real NSApplicationDelegate boundary, but previously omitted that
+            // second half of the transaction.  Runtime witness on 2026-09-07:
+            // Preview pid 39009 accepted the PDF and renamed its live window 277,
+            // while Host received no frontmost-catalog transition and its iPadOS
+            // Scene stayed behind Maps.  Ask the target's real NSApplication to
+            // activate only after the real handler completed; AppKit and
+            // WindowServer still decide which existing/new document window orders
+            // front, and no window is synthesized here.
+            SEL activate = sel_registerName("activateIgnoringOtherApps:");
+            if (((MacWSMsgBoolSEL)objc_msgSend)(
+                    application, sel_registerName("respondsToSelector:"),
+                    activate)) {
+                ((MacWSMsgVoidBool)objc_msgSend)(
+                    application, activate, YES);
+                activationRequested = YES;
+            }
+        }
+        BOOL acknowledged = MacWSWriteOpenDocumentAck(
+            record, accepted ? (uint32_t)count : 0, deadline);
+        fprintf(stderr,
+            "#### APP-INPUT OPEN-DOCUMENTS pid=%d nonce=%016llx count=%lu "
+            "urls=%lu handler=%s status=%d activation=%s ack=%s\n",
+            getpid(), (unsigned long long)record.sceneID,
+            (unsigned long)count, (unsigned long)urls.count,
+            handlerName, status, activationRequested ? "requested" : "none",
+            acknowledged ? "written" : "failed");
+        fflush(stderr);
+        if (accepted) {
+            for (NSNumber *delay in @[@250, @1000]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             delay.longLongValue * NSEC_PER_MSEC),
+                               dispatch_get_main_queue(), ^{
+                    MacWSPublishWindowMetrics();
+                    MacWSNotifyDisplayCatalogChanged('o');
+                });
+            }
+        }
+    };
+    if (urls.count == count) MacWSRouteDocumentURLs(application, delegate, urls, finish);
+    else finish(NO, "invalid-file-url", -1);
 }
 
 static void MacWSHandlePerformQuit(id application) {
@@ -9798,6 +9805,14 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
         return;
     }
 
+    // A document can create the first screen-backed window. Observe its
+    // geometry without requiring pointer hooks or a preexisting NSScreen.
+    if (record.kind == MacWSInputKindOpenDocuments) {
+        MacWSInstallWindowGeometryObservers();
+        MacWSHandleOpenDocuments(record, application);
+        return;
+    }
+
     // UIKit emits a hardware-pointer primary click as a stateful pair. The
     // down may have been consumed below solely to close a synchronous native
     // menu. Balance that exact contact without clicking the newly exposed
@@ -9876,12 +9891,9 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
         return;
     }
 
-    if (record.kind == MacWSInputKindOpenDocuments) {
-        MacWSHandleOpenDocuments(record, application);
-        return;
-    }
-
     if (record.kind == MacWSInputKindDeactivateApplication) {
+        atomic_store_explicit(&MacWSAppInputGameButtons, 0, memory_order_release);
+        MacWSAppInputGameButtonsWindow = 0;
         BOOL before = ((MacWSMsgBool)objc_msgSend)(
             application, sel_registerName("isActive"));
         SEL deactivateSelector = sel_registerName("deactivate");
@@ -11113,7 +11125,8 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
         // back to this Scene's requested base window. This preserves Scene
         // isolation between unrelated same-process document windows.
         if (!windowlessSystemSurface && !reusedGestureRoute &&
-            record.kind != MacWSInputKindRelativePointer) {
+            record.kind != MacWSInputKindRelativePointer &&
+            record.kind != MacWSInputKindGameButtons) {
             id hitWindow = MacWSWindowForScreenPoint(application, screenPoint);
             if (hitWindow && hitWindow != requestedBaseWindow) {
                 NSInteger baseLevel = ((MacWSMsgInteger)objc_msgSend)(
@@ -11360,7 +11373,7 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
         MacWSAppInputPersistentMouseLocationValid = YES;
         id relativeEvent = MacWSCreateAppRelativePointerEvent(
             eventClass, record, window, screenPoint, windowPoint,
-            screenFrame, windowNumber);
+            screenFrame, windowNumber, 5 /* mouseMoved */, 0);
         if (!relativeEvent) {
             fprintf(stderr,
                 "#### APP-INPUT DROP pid=%d reason=relative-event-create "
@@ -11371,7 +11384,9 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
             return;
         }
         MacWSMarkProcessLocalMouseEvent(relativeEvent);
-        MacWSSendMouseEventWithStateBridge(application, relativeEvent, 0);
+        uint32_t held = MacWSAppInputGameButtonsWindow == (uint32_t)windowNumber
+            ? atomic_load_explicit(&MacWSAppInputGameButtons, memory_order_acquire) : 0;
+        MacWSSendMouseEventWithStateBridge(application, relativeEvent, held);
         if (MacWSGamePointerDiagnosticsEnabled()) {
             static _Atomic uint64_t relativeDispatches;
             uint64_t sequence = atomic_fetch_add_explicit(
@@ -11385,6 +11400,53 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
                     windowPoint.x, windowPoint.y);
                 fflush(stderr);
             }
+        }
+        return;
+    }
+    if (record.kind == MacWSInputKindGameButtons) {
+        uint32_t previous = atomic_load_explicit(
+            &MacWSAppInputGameButtons, memory_order_acquire);
+        if (previous && MacWSAppInputGameButtonsWindow != (uint32_t)windowNumber) {
+            // A held route must release its original window before another
+            // window can acquire it. Never reinterpret an old Up in a new owner.
+            fprintf(stderr, "#### APP-INPUT GAME-BUTTONS DROP reason=window-owner\n");
+            return;
+        }
+        uint32_t changed = previous ^ record.buttons;
+        id events[2] = {nil, nil};
+        // Create every edge before committing state, so a failed CGEvent/ABI
+        // validation cannot claim the game received a button it never saw.
+        for (unsigned bit = 0; bit < 2; bit++) {
+            uint32_t mask = 1u << bit;
+            if (!(changed & mask)) continue;
+            BOOL down = (record.buttons & mask) != 0;
+            uint32_t type = bit == 0 ? (down ? 1 : 2) : (down ? 3 : 4);
+            MacWSInputRecord edge = record;
+            edge.pressure = 0;
+            edge.altitude = 0;
+            events[bit] = MacWSCreateAppRelativePointerEvent(eventClass, edge,
+                window, screenPoint, windowPoint, screenFrame, windowNumber,
+                type, bit);
+            if (!events[bit]) {
+                fprintf(stderr, "#### APP-INPUT GAME-BUTTONS DROP reason=event-create\n");
+                return;
+            }
+        }
+        MacWSAppInputGameButtonsWindow = (uint32_t)windowNumber;
+        for (unsigned bit = 0; bit < 2; bit++) {
+            uint32_t mask = 1u << bit;
+            if (!(changed & mask)) continue;
+            previous = (previous & ~mask) | (record.buttons & mask);
+            atomic_store_explicit(&MacWSAppInputGameButtons, previous, memory_order_release);
+            MacWSMarkProcessLocalMouseEvent(events[bit]);
+            MacWSSendMouseEventWithStateBridge(application, events[bit], previous);
+        }
+        if (!record.buttons) MacWSAppInputGameButtonsWindow = 0;
+        if (MacWSGamePointerDiagnosticsEnabled()) {
+            fprintf(stderr, "#### APP-INPUT GAME-BUTTONS pid=%d window=%ld "
+                "mask=%u changed=%u sample=%u\n", getpid(), (long)windowNumber,
+                record.buttons, changed, record.sampleSequence);
+            fflush(stderr);
         }
         return;
     }
@@ -11405,8 +11467,21 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
     BOOL exactPointerStart = record.kind == MacWSInputKindTouchDown ||
         record.kind == MacWSInputKindTap ||
         record.kind == MacWSInputKindSecondaryTap;
-    BOOL processLocalPreciseScroll = record.kind == MacWSInputKindScroll &&
-        MacWSWindowPointUsesProcessLocalPreciseScroll(window, windowPoint);
+    MacWSScrollRoute scrollRoute = MacWSScrollNative;
+    if (record.kind == MacWSInputKindScroll) {
+        scrollRoute = MacWSResolveScrollRoute(
+            &record, window, windowNumber, windowPoint,
+            (__bridge id)MacWSAppInputScrollSessionWindow,
+            MacWSAppInputChromiumScroll);
+        // A new native gesture in the same mixed window must never inherit a
+        // renderer latch, even if the previous stream lost its final packet.
+        if (MacWSAppInputChromiumScroll.windowNumber &&
+            (record.flags & MacWSInputFlagScrollBegan) &&
+            (!(record.flags & MacWSInputFlagScrollMomentum) ||
+             scrollRoute != MacWSScrollChromiumRenderer))
+            MacWSEndAppInputScrollSession();
+    }
+    BOOL processLocalPreciseScroll = scrollRoute != MacWSScrollNative;
     BOOL beginsSystemScroll = record.kind == MacWSInputKindScroll &&
         (record.flags & MacWSInputFlagScrollBegan) != 0 &&
         !processLocalPreciseScroll &&
@@ -11445,10 +11520,10 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
         MacWSClearDeferredRFBMoveEvents();
         return;
     }
-    BOOL catalystContentInput =
+    BOOL catalystContentInput = exactPointerStart &&
         MacWSCatalystWindowUsesProcessLocalInputAtPoint(window, windowPoint);
-    id exactContentView = ((MacWSMsgID)objc_msgSend)(
-        window, sel_registerName("contentView"));
+    id exactContentView = record.kind == MacWSInputKindTouchDown
+        ? ((MacWSMsgID)objc_msgSend)(window, sel_registerName("contentView")) : nil;
     CGPoint exactContentPoint = exactContentView
         ? ((MacWSMsgPointPointID)objc_msgSend)(
             exactContentView, sel_registerName("convertPoint:fromView:"),
@@ -11589,7 +11664,7 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
         MacWSClearDeferredRFBMoveEvents();
         return;
     }
-    if (record.kind == MacWSInputKindScroll &&
+    if (record.kind == MacWSInputKindScroll && !processLocalPreciseScroll &&
         MacWSPostSystemScrollEvent(
             record, screenPoint, screenFrame, window, windowPoint, windowNumber,
             globalWindowNumber)) {
@@ -11600,7 +11675,7 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
     }
     if (record.kind == MacWSInputKindScroll) {
         if (record.source == MacWSInputSourceFinger &&
-            MacWSWindowUsesElectronPreciseScroll(window) &&
+            scrollRoute == MacWSScrollElectron &&
             (record.flags & MacWSInputFlagScrollChanged)) {
             // The process-local Electron route is pixel-precise (runtime CDP
             // evidence above), but Chromium applies less content travel than
@@ -11651,8 +11726,16 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
             // view/action is named here.
             SEL latchScrollTarget = sel_registerName(
                 "_latchViewForScrollEvent:");
-            if (record.flags & MacWSInputFlagScrollBegan)
+            if (record.flags & MacWSInputFlagScrollBegan) {
                 MacWSBeginAppInputScrollSession(window);
+                if (scrollRoute == MacWSScrollChromiumRenderer) {
+                    MacWSAppInputChromiumScroll = (MacWSChromiumScrollSession){
+                        .windowNumber = (uint32_t)windowNumber,
+                        .source = record.source,
+                        .momentum = (record.flags & MacWSInputFlagScrollMomentum) != 0,
+                    };
+                }
+            }
             if (((MacWSMsgBoolSEL)objc_msgSend)(
                     window, sel_registerName("respondsToSelector:"),
                     latchScrollTarget)) {
@@ -11679,6 +11762,8 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
                 // A producer failure must not leak AppKit's view-scrolling
                 // state forever. A real momentum Began advances the generation
                 // within one display interval and cancels this bounded guard.
+                if (scrollRoute == MacWSScrollChromiumRenderer)
+                    MacWSAppInputChromiumScroll.awaitingMomentum = YES;
                 MacWSScheduleAppInputScrollSessionTimeout(window);
             } else {
                 MacWSEndAppInputScrollSession();
@@ -11698,9 +11783,11 @@ static void MacWSPostInputOnMainThread(MacWSInputRecord record) {
                     scrollEvent, sel_registerName("scrollingDeltaX")),
                 ((double (*)(id, SEL))objc_msgSend)(
                     scrollEvent, sel_registerName("scrollingDeltaY")),
-                processLocalPreciseScroll
-                    ? "NSWindow.sendEvent-precise"
-                    : "NSWindow.sendEvent-discrete-fallback");
+                scrollRoute == MacWSScrollChromiumRenderer
+                    ? "NSWindow.sendEvent-precise-chromium-renderer"
+                    : processLocalPreciseScroll
+                        ? "NSWindow.sendEvent-precise"
+                        : "NSWindow.sendEvent-discrete-fallback");
             fflush(stderr);
         }
         return;
@@ -13282,6 +13369,14 @@ static void *MacWSAppInputThread(void *unused) {
                     record.flags, record.contactID);
             fflush(stderr);
         }
+        if (count == sizeof(record) && record.kind == MacWSInputKindGameButtons &&
+            MacWSGamePointerDiagnosticsEnabled()) {
+            fprintf(stderr, "#### APP-INPUT GAME-BUTTONS-RX pid=%d window=%u "
+                "mask=%u sample=%u valid=%s\n", getpid(),
+                MacWSInputWindowIDForScene(record.sceneID), record.buttons,
+                record.sampleSequence, MacWSInputRecordIsValid(&record) ? "YES" : "NO");
+            fflush(stderr);
+        }
         if (count != sizeof(record) || !MacWSInputRecordIsValid(&record)) {
             fprintf(stderr,
                     "#### APP-INPUT REJECT pid=%d bytes=%zd magic=%#x version=%u target=%d\n",
@@ -13681,6 +13776,15 @@ static void MacWSPublishWindowMetrics(void) {
     id keyWindow = ((MacWSMsgID)objc_msgSend)(
         application, sel_registerName("keyWindow"));
     MacWSReconcileUnityCursorState(keyWindow);
+    static BOOL userLibrary;
+    static dispatch_once_t locationOnce;
+    dispatch_once(&locationOnce, ^{
+        char path[PATH_MAX] = {0};
+        uint32_t size = sizeof(path);
+        const char prefix[] = "/Users/mobile/Applications/";
+        userLibrary = _NSGetExecutablePath(path, &size) == 0 &&
+            strncmp(path, prefix, sizeof(prefix) - 1) == 0;
+    });
     BOOL spatialCanvas = MacWSMainBundleUsesSpatialCanvasTouch();
     BOOL fullscreenCanvas =
         MacWSMainBundleUsesFullscreenCanvasPresentation();
@@ -13730,6 +13834,16 @@ static void MacWSPublishWindowMetrics(void) {
         // through displayd's transient stream and cannot satisfy launcher
         // readiness or create their own Scene.
         BOOL visible = orderedVisible && windowLevel == 0;
+        // Don't turn first-run panels into ordinary windows. Check AppKit's
+        // cached NSWindowOcclusionStateVisible, never enumerate the desktop on
+        // the metrics hot path. Status items, menu popups and sheets are out.
+        BOOL workspacePanel = NO;
+        if (userLibrary && orderedVisible && windowLevel > 0 && windowLevel < 24) {
+            SEL getter = sel_registerName("occlusionState");
+            if (((MacWSMsgBoolSEL)objc_msgSend)(window,
+                    sel_registerName("respondsToSelector:"), getter))
+                workspacePanel = (((MacWSMsgUInteger)objc_msgSend)(window, getter) & 2u) != 0;
+        }
         if (relativePointerRequested && window == keyWindow)
             relativeContractRepresented = YES;
         id presentingWindow = MacWSPresentingWindow(window, application);
@@ -13758,6 +13872,7 @@ static void MacWSPublishWindowMetrics(void) {
                 (maximum.height <= minimum.height + 0.75
                     ? MacWSStreamWindowFixedHeight : 0) |
                 (visible ? MacWSStreamWindowVisible : 0) |
+                (workspacePanel && !transient ? MacWSWindowMetricsWorkspacePanel : 0) |
                 (transient ? MacWSStreamWindowTransient : 0) |
                 (window == keyWindow ? MacWSStreamWindowFocused : 0) |
                 (hasShadow ? MacWSStreamWindowHasShadow : 0) |
@@ -13778,6 +13893,16 @@ static void MacWSPublishWindowMetrics(void) {
             memcpy(&entry.configureAck, ackData.bytes, sizeof(entry.configureAck));
         [entries appendBytes:&entry length:sizeof(entry)];
         if (diagnosticEntries) {
+            // This injected arm64e image cannot safely message its own
+            // Objective-C constant strings in a macOS shared-cache process.
+            // Build the diagnostic-only format and substitution strings
+            // through the target runtime, exactly like the production menu
+            // and bundle-identity paths above.
+            NSString *emptyString = MacWSRuntimeString("");
+            NSString *yesString = MacWSRuntimeString("YES");
+            NSString *noString = MacWSRuntimeString("NO");
+            NSString *formatString = MacWSRuntimeString(
+                "id=%ld class=%s title=%@ style=%#lx frame=%.1fx%.1f min=%.1fx%.1f max=%.1fx%.1f resizable=%@ fixed=%@x%@ level=%ld visible=%@ transient=%@ api-min=%.1fx%.1f api-max=%.1fx%.1f content-min=%.1fx%.1f content-max=%.1fx%.1f required-min=%.1fx%.1f required-max=%.1fx%.1f increments=%.1fx%.1f");
             id title = ((MacWSMsgID)objc_msgSend)(
                 window, sel_registerName("title"));
             NSUInteger styleMask = ((MacWSMsgUInteger)objc_msgSend)(
@@ -13797,16 +13922,17 @@ static void MacWSPublishWindowMetrics(void) {
                                            &requiredMaximum);
             CGSize apiIncrements = MacWSOptionalDiagnosticWindowSize(
                 window, sel_registerName("resizeIncrements"));
-            [diagnosticEntries addObject:[NSString stringWithFormat:
-                @"id=%ld class=%s title=%@ style=%#lx frame=%.1fx%.1f min=%.1fx%.1f max=%.1fx%.1f resizable=%@ fixed=%@x%@ level=%ld visible=%@ transient=%@ api-min=%.1fx%.1f api-max=%.1fx%.1f content-min=%.1fx%.1f content-max=%.1fx%.1f required-min=%.1fx%.1f required-max=%.1fx%.1f increments=%.1fx%.1f",
-                (long)number, object_getClassName(window), title ?: @"",
+            [diagnosticEntries addObject:[NSString stringWithFormat:formatString,
+                (long)number, object_getClassName(window), title ?: emptyString,
                 (unsigned long)styleMask, frame.size.width, frame.size.height,
                 minimum.width, minimum.height, maximum.width, maximum.height,
-                resizable ? @"YES" : @"NO",
-                maximum.width <= minimum.width + 0.75 ? @"YES" : @"NO",
-                maximum.height <= minimum.height + 0.75 ? @"YES" : @"NO",
-                (long)windowLevel, visible ? @"YES" : @"NO",
-                transient ? @"YES" : @"NO",
+                resizable ? yesString : noString,
+                maximum.width <= minimum.width + 0.75
+                    ? yesString : noString,
+                maximum.height <= minimum.height + 0.75
+                    ? yesString : noString,
+                (long)windowLevel, visible ? yesString : noString,
+                transient ? yesString : noString,
                 apiMinimum.width, apiMinimum.height,
                 apiMaximum.width, apiMaximum.height,
                 apiContentMinimum.width, apiContentMinimum.height,
@@ -13842,7 +13968,8 @@ static void MacWSPublishWindowMetrics(void) {
                 "#### APP-INPUT WINDOW-METRICS pid=%d generation=%llu %s\n",
                 getpid(),
                 (unsigned long long)(MacWSWindowMetricsGeneration + 1),
-                [[diagnosticEntries componentsJoinedByString:@" | "]
+                [[diagnosticEntries componentsJoinedByString:
+                    MacWSRuntimeString(" | ")]
                     UTF8String]);
             fflush(stderr);
         }
@@ -14078,6 +14205,7 @@ static void MacWSInstallAppInputBridgeNow(void) {
     }
     if (dockEndpoint) MacWSPublishDockExposeState(NO);
     if (!dockEndpoint) {
+        MacWSObservePackageFonts();
         MacWSInstallUnityRelativePointerContract();
         if (!MacWSOriginalUnitySetShowCursor)
             MacWSScheduleUnityRelativePointerContractInstall(0);
@@ -14188,10 +14316,8 @@ static void MacWSScheduleAppInputBridgeInstall(unsigned attempt) {
 }
 
 __attribute__((constructor)) static void MacWSInstallAppInputBridge(void) {
-    const char *utility_process = getenv("MACWS_UTILITY_PROCESS");
-    if (utility_process && strcmp(utility_process, "1") == 0) return;
-    const char *shell_env = getenv("VSCODE_RESOLVING_ENVIRONMENT");
-    if (shell_env && strcmp(shell_env, "1") == 0) return;
+    if (MacWSIsUtilityProcess()) return;
+    if (MacWSIsResolvingShellEnvironment()) return;
     MacWSInstallAppInputBridgeNow();
     if (atomic_load_explicit(&MacWSAppInputInstallState,
                              memory_order_acquire) != 2) {

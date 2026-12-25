@@ -8,7 +8,7 @@ include $(THEOS)/makefiles/common.mk
 SUBPROJECTS += MTLCompilerBypassOSCheck MacWSWindowing MacWSCatalystLaunch MTLSimDriverHost launchdchrootexec autosignd macwsallocd macwshostd macwscontrolprobe macwskeychaind macwsthermal macwslocationd macwsaudiooutd mountdevfs ViewBridgeChrootProxy HIServicesChrootProxy OpenAndSavePanelChrootProxy QuickLookUIServiceChrootProxy DockHelperChrootProxy ExtensionKitChrootProxy SettingsExtensionChrootProxy FileCoordinationChrootProxy FileCoordinationMachBridge GeodChrootProxy WriteConfigChrootProxy LocationdChrootProxy mtl_keepalive MacWSHost MacWSCatalystLauncher SettingsExtensionMetadata misc/PingMTLCompilerService
 SUBPROJECTS += macwsairtools
 # macOS subprojects
-SUBPROJECTS += launchservicesd libmachook macwsinputd macwsdisplayd macwsinteropd macwsworkspacectl macwsneofetch macwstccdprobe
+SUBPROJECTS += launchservicesd libmachook CydiaSubstrateProvider macwsinputd macwsdisplayd macwsinteropd macwsworkspacectl macwsneofetch macwstccdprobe
 
 include $(THEOS_MAKE_PATH)/aggregate.mk
 
@@ -21,6 +21,7 @@ after-stage::
 	@mkdir -p $(THEOS_STAGING_DIR)/usr/macOS/share/certificates
 	@mkdir -p $(THEOS_STAGING_DIR)/usr/macOS/libexec/MacWSInteropService.app/Contents/MacOS
 	@rm -rf $(THEOS_STAGING_DIR)/usr/macOS/bin/__pycache__
+	@rm -rf $(THEOS_STAGING_DIR)/usr/macOS/bin/macws_apps/__pycache__
 	@rm -f $(THEOS_STAGING_DIR)/usr/macOS/bin/.ldid.entitlements.plist
 	@mkdir -p $(THEOS_STAGING_DIR)/usr/macOS/share/vscode/macwsguide.macws-aquarium-runner-0.0.2
 	@install -m 0644 misc/com.macwsguide.vscode.plist \
@@ -66,12 +67,26 @@ after-stage::
 		misc/ensure_office_metal2metal.py \
 		misc/metal2metal_manifest.py \
 		misc/metal2metal_profiles.py \
+		misc/metal2metal_reader.py \
 		misc/repack_metallib_macabi.py \
 		$(THEOS_STAGING_DIR)/usr/macOS/bin/
 	@install -m 0644 misc/install_stray_exact_metallib.py \
 		$(THEOS_STAGING_DIR)/usr/macOS/bin/install_stray_exact_metallib.py
 	@install -m 0644 misc/add_macho_load_dylib.py \
-		$(THEOS_STAGING_DIR)/usr/macOS/bin/add_macho_load_dylib.py
+		misc/macws_provider_contract.py \
+		$(THEOS_STAGING_DIR)/usr/macOS/bin/
+	@provider="$(THEOS_OBJ_DIR)/macosx/CydiaSubstrate"; \
+		if [ ! -f "$$provider" ]; then \
+			provider="$(THEOS_PROJECT_DIR)/CydiaSubstrateProvider/.theos/obj/macosx/CydiaSubstrate"; \
+		fi; \
+		test -f "$$provider" || { \
+			echo 'ERROR: staged provider build is missing (CydiaSubstrateProvider).' >&2; \
+			exit 1; \
+		}; \
+		python3 "$(THEOS_PROJECT_DIR)/misc/macws_provider_contract.py" stage \
+			--binary "$$provider" \
+			--destination "$(THEOS_STAGING_DIR)/usr/macOS/Frameworks/CydiaSubstrate.framework" \
+			--lipo lipo
 	@install -m 0644 layout/usr/macOS/bin/prepare_ventura_windowserver.py \
 		$(THEOS_STAGING_DIR)/usr/macOS/bin/prepare_ventura_windowserver.py
 	@install -m 0644 misc/patch_electron_pa_ios_va.py \
@@ -90,6 +105,20 @@ after-stage::
 			exit 1; \
 		fi
 	@echo '==> Staged fat libmachook under both dependency names'
+
+# Optional APFS/HFS reader built by misc/build_app_archive_reader.sh. The
+# upstream source and notices are mandatory whenever the binary is packaged.
+APP_ARCHIVE_READER ?= $(THEOS_PROJECT_DIR)/tmp/macws-archive-reader
+ifneq ($(wildcard $(APP_ARCHIVE_READER)),)
+after-stage::
+	@mkdir -p "$(THEOS_STAGING_DIR)/usr/macOS/share/7zip"
+	@cd "$(APP_ARCHIVE_READER)/share/7zip" && install -m 0644 \
+		License.txt copying.txt unRarLicense.txt README.txt \
+		7zip-26.06.tar.gz build_app_archive_reader.sh \
+		"$(THEOS_STAGING_DIR)/usr/macOS/share/7zip/"
+	@install -m 0755 "$(APP_ARCHIVE_READER)/bin/macpad-7zz" \
+		"$(THEOS_STAGING_DIR)/usr/macOS/bin/macpad-7zz"
+endif
 
 # SpringBoard is arm64e and requires authenticated data fixups for Objective-C
 # and CF constant objects. The iPad's lld does not encode those fixups correctly

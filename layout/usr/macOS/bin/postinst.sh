@@ -94,6 +94,7 @@ MACHO_PATCHER="/var/jb/usr/macOS/bin/set_macos_version.py"
 OBJC_TRAMPOLINE_PATCHER="/var/jb/usr/macOS/bin/ensure_objc_trampolines_arm64.py"
 LIBMACHOOK="/var/jb/usr/macOS/lib/libmachook.dylib"
 LIBMACHOOK_ARM64="/var/jb/usr/macOS/lib/libmachook_arm64.dylib"
+PROVIDER_TARGET="$ROOTFS/System/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
 LIPO="/var/jb/usr/bin/lipo"
 
 # Keep App-driven repair self-contained. Package installation normally fixes
@@ -139,6 +140,16 @@ for lib in "$LIBMACHOOK" "$LIBMACHOOK_ARM64"; do
     fi
 done
 
+# Publish the same package-owned provider the package installed, before the
+# trustcache snapshot below. The publisher reconstructs the fat image from the
+# two thin companions, signs with the existing project contract, atomically
+# replaces the chroot file on a fresh inode, and verifies live admission of
+# both arm slices. Never fall back to the native /var/jb/Library substrate.
+bash /var/jb/usr/macOS/bin/macws_publish_substrate.sh || {
+    echo '[ERROR] cannot publish the CydiaSubstrate provider' >&2
+    exit 1
+}
+
 # ─── Trustcache optimization: cache existing hashes ─────────────────────────
 # Dump trustcache once at startup to avoid repeated jbctl calls
 TRUSTCACHE_FILE="/tmp/postinst_trustcache_$$"
@@ -151,19 +162,59 @@ is_trusted() {
     grep -qi "$cdhash" "$TRUSTCACHE_FILE" 2>/dev/null
 }
 
+# True only when the named service is inside the top-level
+# com.apple.private.tcc.allow array.  The same name also appears in
+# com.apple.private.tcc.manager.check-by-audit-token, which is a different
+# capability, so a plain grep cannot prove the union contract (R008).
+tcc_allow_contains() {
+    awk -v want="$1" '
+        /<key>com\.apple\.private\.tcc\.allow<\/key>/ { inblk = 1; next }
+        inblk {
+            if (index($0, "<string>" want "</string>")) found = 1
+            if ($0 ~ /<\/array>/) inblk = 0
+        }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
 trust_cdhash() {
     local cdhash="$1"
     local path="$2"
     local arch="$3"
+    local live_info=""
     if is_trusted "$cdhash"; then
         echo "[SKIP] $path [$arch]: $cdhash (already trusted)"
         return 0
     fi
     echo "[ADD]  $path [$arch]: $cdhash"
-    jbctl trustcache add "$cdhash"
+    if ! jbctl trustcache add "$cdhash"; then
+        # A backend may report an already-present hash as a failure.  Only
+        # accept that case after observing live membership; never record a
+        # genuinely failed admission as trusted for the rest of this run.
+        live_info=$(jbctl trustcache info 2>/dev/null) || live_info=""
+        if ! printf '%s\n' "$live_info" | grep -qi "$cdhash"; then
+            echo "[FAIL] $path [$arch]: $cdhash (jbctl trustcache add failed)" >&2
+            return 1
+        fi
+    fi
     # Add to cache so we don't re-add duplicates within this run
     echo "$cdhash" >> "$TRUSTCACHE_FILE"
 }
+
+# Mandatory provider admission: a missing CodeDirectory or a genuinely failed
+# trustcache add must stop the repair rather than leave a broken chroot image.
+for provider_arch in arm64 arm64e; do
+    provider_hash=$(ldid -arch "$provider_arch" -h "$PROVIDER_TARGET" 2>/dev/null \
+        | grep CDHash= | cut -c8-)
+    [ -n "$provider_hash" ] || {
+        echo "[ERROR] provider has no $provider_arch CodeDirectory: $PROVIDER_TARGET" >&2
+        exit 1
+    }
+    trust_cdhash "$provider_hash" "$PROVIDER_TARGET" "$provider_arch" || {
+        echo "[ERROR] provider trust admission failed ($provider_arch)" >&2
+        exit 1
+    }
+done
 
 # Sign a binary with the project entitlements AND register all its CDHashes.
 # Optimized: skip re-signing if all per-arch hashes are already trusted.
@@ -391,6 +442,7 @@ sign_and_trustcache_merging_native_entitlements() {
     local identifier="$4"
     local explicit_requirement="${5:-0}"
     local strip_keys="${6:-}"
+    local final_entitlements="${7:-}"
     [ -f "$path" ] || return 0
     [ -f "$native_entitlements" ] || return 1
 
@@ -406,6 +458,11 @@ sign_and_trustcache_merging_native_entitlements() {
             dominated=0
         fi
     done
+    if [ -n "$final_entitlements" ] &&
+       ! printf '%s\n' "$current_entitlements" |
+            tcc_allow_contains 'kTCCServiceListenEvent'; then
+        dominated=0
+    fi
     if [ "$explicit_requirement" -eq 1 ]; then
         ldid -q "$path" 2>/dev/null | strings |
             grep -Fqx "$identifier" || requirement_valid=0
@@ -486,6 +543,13 @@ PYEOF
         }
         rm -f "$merged_ent"
     fi
+    # Optional final admission profile for a service whose reviewed contract
+    # is the project/native UNION.  The native passes above set overlapping
+    # arrays to the native value; this last -M merge restores the project
+    # entries (e.g. kTCCServiceListenEvent) while preserving native-only keys.
+    if [ -n "$final_entitlements" ]; then
+        ldid -I"$identifier" -S"$final_entitlements" -M "$path" || return 1
+    fi
     current_entitlements=$(ldid -e "$path" 2>/dev/null || true)
     printf '%s\n' "$current_entitlements" |
         grep -Fq '<key>com.apple.private.graphics-restart-no-kill</key>' || return 1
@@ -500,7 +564,8 @@ PYEOF
     fi
     for arch in arm64 arm64e x86_64; do
         h=$(ldid -arch "$arch" -h "$path" 2>/dev/null | grep CDHash= | cut -c8-)
-        [ -n "$h" ] && trust_cdhash "$h" "$path" "$arch"
+        [ -n "$h" ] || continue
+        trust_cdhash "$h" "$path" "$arch" || return 1
     done
     return 0
 }
@@ -1460,12 +1525,15 @@ if [ -f "$tccd_target" ]; then
            grep -Fq '<key>com.apple.private.graphics-restart-no-kill</key>' &&
        printf '%s\n' "$tccd_current" |
            grep -Fq '<key>com.apple.private.notificationcenterui.tcc</key>' &&
+       printf '%s\n' "$tccd_current" |
+           tcc_allow_contains 'kTCCServiceListenEvent' &&
        ldid -h "$tccd_target" 2>/dev/null |
            grep -Fqx 'Identifier=com.apple.tccd'; then
         for tccd_arch in arm64 arm64e x86_64; do
             tccd_h=$(ldid -arch "$tccd_arch" -h "$tccd_target" 2>/dev/null |
                 grep CDHash= | cut -c8-)
-            [ -n "$tccd_h" ] && trust_cdhash "$tccd_h" "$tccd_target" "$tccd_arch"
+            [ -n "$tccd_h" ] || continue
+            trust_cdhash "$tccd_h" "$tccd_target" "$tccd_arch" || exit 1
         done
     else
         [ -e "${tccd_target}.macws-original" ] ||
@@ -1476,7 +1544,16 @@ if [ -f "$tccd_target" ]; then
             "$tccd_temporary" \
             "$TCCD_NATIVE_ENT" \
             '<key>com.apple.private.notificationcenterui.tcc</key>' \
-            'com.apple.tccd' || {
+            'com.apple.tccd' \
+            0 '' "$ENT" || {
+            rm -f "$tccd_temporary"
+            exit 1
+        }
+        # The reviewed tccd contract is the project/native UNION: the final
+        # project pass must have restored ListenEvent beside the native
+        # SystemPolicyAllFiles entry.
+        ldid -e "$tccd_temporary" 2>/dev/null |
+            tcc_allow_contains 'kTCCServiceListenEvent' || {
             rm -f "$tccd_temporary"
             exit 1
         }
@@ -1675,92 +1752,10 @@ fi
 
 ROOTFS=/var/mnt/rootfs
 
-# Ventura QuartzCore's real desktop-window-effects shaders are compiled for a
-# macOS AIR target, while this project intentionally executes them on the iOS
-# native AGX driver. The focused provisioner preserves the original library,
-# regenerates a complete secondary macabi artifact when required, and verifies
-# the source/output identities recorded by metal2metal. It is also called by
-# dpkg's postinst so an upgrade cannot leave a stale shader artifact behind
-# valid trust sentinels.
-METAL2METAL=/var/jb/usr/macOS/bin/metal2metal.py
-METAL2METAL_ROUTE_DIR="$ROOTFS/usr/local/share/macws/metal2metal/routes"
-QC_LLVM_DIS=/var/jb/usr/lib/llvm-16/bin/llvm-dis
-QC_LLVM_AS=/var/jb/usr/lib/llvm-16/bin/llvm-as
-
-qc_sha256() {
-	sha256sum "$1" 2>/dev/null | awk '{print $1}'
-}
-
-bash /var/jb/usr/macOS/bin/ensure_quartzcore_compat.sh || exit 1
-
-# SkyLight has an independent desktop AIR target mismatch. Runtime failures
-# reached backing-window, menu-bar, Mission Control, simple-color,
-# alpha-texture, tile, and window-shadow paths. metal_source_probe enumerated
-# all 54 functions in the exact Ventura 13.4 source and confirmed that every
-# function carries the same desktop target (43 base functions and 11 requiring
-# function constants). Retarget the complete library as one coherent closure;
-# never replace the process-wide source library.
-SKY_DEFAULT="$ROOTFS/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib"
-SKY_EXPECTED_SHA256=378174fcbf7fc639aa737cad7a765690b2d76fa3a66c7a8e71018441f3ac3184
-SKY_COMPAT_DIR="$ROOTFS/usr/local/share/macws/skylight"
-SKY_COMPAT_TARGET="$SKY_COMPAT_DIR/SkyLightShaders-desktop-effects-macabi.metallib"
-SKY_MANIFEST_TARGET="$METAL2METAL_ROUTE_DIR/skylight-shaders.route.plist"
-SKY_COMPAT_EXPECTED_SHA256=bfe93e8146325a912a0db9fc1ed28a2de32aa9ccb4065148398be12ac0644df1
-if [ "$(qc_sha256 "$SKY_DEFAULT")" != "$SKY_EXPECTED_SHA256" ]; then
-	echo "[ERROR] SkyLightShaders.air64.metallib is not the supported macOS 13.4 library." >&2
-	exit 1
-fi
-mkdir -p "$SKY_COMPAT_DIR" "$METAL2METAL_ROUTE_DIR" || exit 1
-SKY_COMPAT_TMP="$SKY_COMPAT_TARGET.new.$$"
-SKY_MANIFEST_TMP="$SKY_MANIFEST_TARGET.new.$$"
-python3 "$METAL2METAL" translate "$SKY_DEFAULT" "$SKY_COMPAT_TMP" \
-	--llvm-dis "$QC_LLVM_DIS" --llvm-as "$QC_LLVM_AS" \
-	--runtime-manifest "$SKY_MANIFEST_TMP" \
-	--runtime-source-path "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib" \
-	--runtime-output-path "/usr/local/share/macws/skylight/SkyLightShaders-desktop-effects-macabi.metallib" || exit 1
-if [ "$(qc_sha256 "$SKY_COMPAT_TMP")" != "$SKY_COMPAT_EXPECTED_SHA256" ]; then
-	echo "[ERROR] Generated SkyLight desktop-effects library failed exact validation." >&2
-	exit 1
-fi
-python3 "$METAL2METAL" verify-runtime-manifest "$SKY_MANIFEST_TMP" \
-	--source "$SKY_DEFAULT" --output "$SKY_COMPAT_TMP" || exit 1
-chmod 0644 "$SKY_COMPAT_TMP" || exit 1
-chmod 0644 "$SKY_MANIFEST_TMP" || exit 1
-mv -f "$SKY_COMPAT_TMP" "$SKY_COMPAT_TARGET" || exit 1
-mv -f "$SKY_MANIFEST_TMP" "$SKY_MANIFEST_TARGET" || exit 1
-echo '[INFO] installed exact SkyLight desktop-effects macabi shader library'
-
-# MPSImage supplies the real desktop-effects reduction kernel reached after
-# SkyLight's desktop surface pipelines are available. Runtime-confirmed
-# failures first exposed its reduction kernels, but the ABI
-# mismatch belongs to the library target rather than those names. Translate
-# the complete exact Ventura source and let the generated manifest describe
-# base versus function-constant creation structurally.
-MPSIMAGE_DEFAULT="$ROOTFS/System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSImage.framework/Versions/A/Resources/default.metallib"
-MPSIMAGE_EXPECTED_SHA256=376ded7ee154429f6950656eb668b26af27fc6149b734b11dd48a33d68fe4285
-MPSIMAGE_COMPAT_DIR="$ROOTFS/usr/local/share/macws/mpsimage"
-MPSIMAGE_COMPAT_TARGET="$MPSIMAGE_COMPAT_DIR/default-desktop-effects-macabi.metallib"
-MPSIMAGE_MANIFEST_TARGET="$METAL2METAL_ROUTE_DIR/mpsimage-default.route.plist"
-if [ "$(qc_sha256 "$MPSIMAGE_DEFAULT")" != "$MPSIMAGE_EXPECTED_SHA256" ]; then
-	echo "[ERROR] MPSImage default.metallib is not the supported macOS 13.4 library." >&2
-	exit 1
-fi
-mkdir -p "$MPSIMAGE_COMPAT_DIR" "$METAL2METAL_ROUTE_DIR" || exit 1
-MPSIMAGE_COMPAT_TMP="$MPSIMAGE_COMPAT_TARGET.new.$$"
-MPSIMAGE_MANIFEST_TMP="$MPSIMAGE_MANIFEST_TARGET.new.$$"
-python3 "$METAL2METAL" translate "$MPSIMAGE_DEFAULT" "$MPSIMAGE_COMPAT_TMP" \
-	--llvm-dis "$QC_LLVM_DIS" --llvm-as "$QC_LLVM_AS" \
-	--auto-lower-known-air \
-	--runtime-manifest "$MPSIMAGE_MANIFEST_TMP" \
-	--runtime-source-path "/System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSImage.framework/Versions/A/Resources/default.metallib" \
-	--runtime-output-path "/usr/local/share/macws/mpsimage/default-desktop-effects-macabi.metallib" || exit 1
-python3 "$METAL2METAL" verify-runtime-manifest "$MPSIMAGE_MANIFEST_TMP" \
-	--source "$MPSIMAGE_DEFAULT" --output "$MPSIMAGE_COMPAT_TMP" || exit 1
-chmod 0644 "$MPSIMAGE_COMPAT_TMP" || exit 1
-chmod 0644 "$MPSIMAGE_MANIFEST_TMP" || exit 1
-mv -f "$MPSIMAGE_COMPAT_TMP" "$MPSIMAGE_COMPAT_TARGET" || exit 1
-mv -f "$MPSIMAGE_MANIFEST_TMP" "$MPSIMAGE_MANIFEST_TARGET" || exit 1
-echo '[INFO] installed complete MPSImage metal2metal library'
+# Deep installation, upgrades and startup must use the same Metal tools
+# and consumer verification. Separate translation here previously replaced
+# a working device-built MPSImage with LLVM 16 output after each deep install.
+bash /var/jb/usr/macOS/bin/ensure_metal2metal_compat.sh || exit 1
 
 # Chromium 148 / Electron 42 ships ANGLE's default Metal library for macOS.
 # Its container loads in the chroot, but iOS MTLCompilerService rejects

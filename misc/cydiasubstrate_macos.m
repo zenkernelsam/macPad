@@ -11,9 +11,14 @@
 //
 // Status: SCAFFOLD, not a fix.
 //   * MSGetImageByName: real implementation (dyld image-name walk).
-//   * MSFindSymbol: real implementation — LC_DYLD_INFO export-trie walk
-//     (dyld-4 shared-cache images carry no usable LC_SYMTAB), with LC_SYMTAB
-//     fallback and strict bounds checks.
+//   * MSFindSymbol: real implementation — LC_DYLD_INFO/LC_DYLD_EXPORTS_TRIE
+//     walk, with an LC_SYMTAB fallback for local (non-exported) symbols.
+//     Both paths convert the linker's FILE offset through the live
+//     __LINKEDIT mapping (`slide + LINKEDIT.vmaddr + (off - fileoff)`).
+//     That distinction is load-bearing for dyld shared-cache images, where
+//     `slide + fileoff` addresses unrelated memory; it is also what lets
+//     local N_SECT symbols (e.g. SkyLight's _audit_token_check_tcc_access)
+//     resolve at all.
 //   * MSHookFunction: minimal trampoline implementation PLUS an
 //     explicit permit whitelist (R003-F02 containment).  A patch is
 //     installed only for targets pre-registered via MACWSHookPermit()
@@ -26,7 +31,13 @@
 //     behavior.  This is NOT presented as a general substrate repair:
 //     no relocation fixups, no thread-quiescence protocol, atomicity is
 //     limited to caller-chosen quiescent scope (ctor/add-image time).
-//   * MSHookMessageEx: NO-OP stub (method-swizzle not implemented).
+//   * MSHookMessageEx: real exact-class method swizzle via libobjc's
+//     class_replaceMethod; returns the previously invoked IMP. Methods that
+//     are only inherited are overridden on the requested class, so a
+//     superclass implementation is never mutated. Missing class/selector/
+//     replacement fails closed and installs nothing. No thread-quiescence
+//     protocol beyond libobjc's own method-cache flush. See the
+//     implementation for the precise contract and its limits.
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -35,6 +46,7 @@
 #include <mach/mach.h>
 #include <objc/message.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -121,6 +133,29 @@ static const char *image_path_for_header(const void *header) {
     return NULL;
 }
 
+// Convert a Mach-O LINKER FILE offset (LC_SYMTAB symoff/stroff, export-trie
+// dataoff, ...) to the live address inside this image's mapped __LINKEDIT.
+//
+// dyld maps a segment at `slide + segment.vmaddr`, while the linker stores
+// every file-backed offset relative to the segment's `fileoff`. Those two
+// coordinate systems coincide only when `vmaddr - fileoff` is constant
+// across segments, which is not true for images inside a dyld shared
+// cache. Using `slide + fileoff` there reads unrelated cache bytes, so a
+// local symbol resolves to NULL even though the Mach-O data is present.
+// Everything reachable through this helper is bounded by `filesize` (not
+// `vmsize`): the tail of LINKEDIT is zero-fill and must never be walked.
+static const uint8_t *linkedit_file_ptr(
+        const struct segment_command_64 *linkedit, uintptr_t slide,
+        uint64_t file_offset, uint64_t size) {
+    if (!linkedit || !size) return NULL;
+    if (file_offset < linkedit->fileoff) return NULL;
+    uint64_t delta = file_offset - linkedit->fileoff;
+    if (delta > linkedit->filesize ||
+        size > (uint64_t)linkedit->filesize - delta)
+        return NULL;
+    return (const uint8_t *)(slide + (uintptr_t)linkedit->vmaddr + delta);
+}
+
 static void *find_sym_in_image(const struct mach_header_64 *mh,
                                const char *name) {
     if (!mh || !name || !*name) return NULL;
@@ -129,7 +164,8 @@ static void *find_sym_in_image(const struct mach_header_64 *mh,
 
     // Preferred path: let dyld itself resolve the export. dlopen with
     // RTLD_NOLOAD returns the already-loaded image without side effects,
-    // and dlsym walks its real export trie inside libdyld.
+    // and dlsym walks its real export trie inside libdyld. Local symbols
+    // are not exported, so they fall through to the manual walk below.
     const char *path = image_path_for_header(mh);
     if (path) {
         void *handle = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
@@ -141,8 +177,9 @@ static void *find_sym_in_image(const struct mach_header_64 *mh,
         }
     }
 
-    uintptr_t slide = 0;
-    uintptr_t le_lo = 0, le_hi = 0;
+    uintptr_t text_vmaddr = 0;
+    int have_text = 0;
+    const struct segment_command_64 *linkedit = NULL;
     const struct dyld_info_command *dyldinfo = NULL;
     const struct linkedit_data_command *exports_trie = NULL;
     const struct symtab_command *symtab = NULL;
@@ -157,12 +194,14 @@ static void *find_sym_in_image(const struct mach_header_64 *mh,
         if (cmd->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg =
                 (const struct segment_command_64 *)lc;
-            uintptr_t seg_slide = (uintptr_t)mh - (uintptr_t)seg->vmaddr;
-            if (!strncmp(seg->segname, "__TEXT", 7))
-                slide = seg_slide;
-            if (!strncmp(seg->segname, "__LINKEDIT", 11)) {
-                le_lo = (uintptr_t)seg->vmaddr + seg_slide;
-                le_hi = le_lo + (uintptr_t)seg->vmsize;
+            // segname is a fixed 16-byte, NUL-padded field; comparing all
+            // 16 bytes keeps "__TEXT" from also matching "__TEXT_EXEC".
+            if (!have_text && !strncmp(seg->segname, "__TEXT", 16)) {
+                text_vmaddr = (uintptr_t)seg->vmaddr;
+                have_text = 1;
+            } else if (!linkedit &&
+                       !strncmp(seg->segname, "__LINKEDIT", 16)) {
+                linkedit = seg;
             }
         } else if (cmd->cmd == LC_DYLD_INFO ||
                    cmd->cmd == LC_DYLD_INFO_ONLY) {
@@ -175,42 +214,52 @@ static void *find_sym_in_image(const struct mach_header_64 *mh,
         lc += cmd->cmdsize;
     }
 
-    // Prefer the export trie — shared-cache images have no usable symtab.
+    // The slide is defined by __TEXT only. Any image without a real
+    // __LINKEDIT (or whose header is not mapped at/above its vmaddr) fails
+    // closed rather than guessing an address.
+    if (!have_text || text_vmaddr > (uintptr_t)mh) return NULL;
+    uintptr_t slide = (uintptr_t)mh - text_vmaddr;
+    if (!linkedit) return NULL;
+
+    // Export trie first — it covers exported symbols of cache images.
     uint32_t trie_off = exports_trie ? exports_trie->dataoff
                                      : (dyldinfo ? dyldinfo->export_off : 0);
     uint32_t trie_size = exports_trie ? exports_trie->datasize
                                       : (dyldinfo ? dyldinfo->export_size : 0);
-    if (trie_off && trie_size) {
-        const uint8_t *trie = (const uint8_t *)(slide + trie_off);
+    const uint8_t *trie = linkedit_file_ptr(
+        linkedit, slide, trie_off, trie_size);
+    if (trie) {
         const uint8_t *trie_end = trie + trie_size;
-        // Only walk when the whole region lies inside the image's own
-        // mapped __LINKEDIT; anything else is a malformed foreign header.
-        if (le_lo && (uintptr_t)trie >= le_lo &&
-            (uintptr_t)trie_end <= le_hi && trie_end > trie) {
-            char acc[1024];
-            acc[0] = '\0';
-            const uint8_t *off = trie_find_addr(
-                trie, trie, trie_end, name, acc, 0, sizeof(acc), 0);
-            if (off)
-                return (void *)((uintptr_t)mh + (uintptr_t)off);
-        }
+        char acc[1024];
+        acc[0] = '\0';
+        const uint8_t *off = trie_find_addr(
+            trie, trie, trie_end, name, acc, 0, sizeof(acc), 0);
+        if (off)
+            return (void *)((uintptr_t)mh + (uintptr_t)off);
     }
 
-    // LC_SYMTAB fallback (non-cache images).
-    if (symtab) {
-        const struct nlist_64 *nl =
-            (const struct nlist_64 *)(slide + symtab->symoff);
-        const char *strtab = (const char *)(slide + symtab->stroff);
-        const char *str_end = strtab + symtab->strsize;
-        if (!le_lo || (uintptr_t)nl < le_lo ||
-            (uintptr_t)(nl + symtab->nsyms) > le_hi ||
-            (uintptr_t)strtab < le_lo || (uintptr_t)str_end > le_hi)
-            return NULL;
+    // LC_SYMTAB fallback: the only path to local (non-exported) symbols.
+    // N_TYPE == N_SECT accepts both external and local defined symbols;
+    // the reference provider likewise does not require N_EXT.
+    if (symtab && symtab->nsyms) {
+        const struct nlist_64 *nl = (const struct nlist_64 *)
+            linkedit_file_ptr(linkedit, slide, symtab->symoff,
+                              (uint64_t)symtab->nsyms * sizeof(*nl));
+        const char *strtab = (const char *)
+            linkedit_file_ptr(linkedit, slide, symtab->stroff,
+                              symtab->strsize);
+        if (!nl || !strtab) return NULL;
+        // Linked images store the symbol's UNSLID vmaddr in n_value; the
+        // __TEXT slide is therefore the correct runtime adjustment.
         for (uint32_t i = 0; i < symtab->nsyms; i++) {
-            const char *sname = strtab + nl[i].n_un.n_strx;
-            if (sname < strtab || sname >= str_end) continue;
-            if (!strcmp(sname, name) && (nl[i].n_type & N_TYPE) == N_SECT)
-                return (void *)(slide + nl[i].n_value);
+            uint32_t strx = nl[i].n_un.n_strx;
+            if (strx == 0 || strx >= symtab->strsize) continue;
+            const char *sname = strtab + strx;
+            size_t remain = (size_t)symtab->strsize - strx;
+            if (!memchr(sname, '\0', remain)) continue;
+            if (!strcmp(sname, name) &&
+                (nl[i].n_type & N_TYPE) == N_SECT)
+                return (void *)(slide + (uintptr_t)nl[i].n_value);
         }
     }
     return NULL;
@@ -262,15 +311,22 @@ static int macws_insn_pc_relative(uint32_t i) {
     return 0;
 }
 
-// Defense-in-depth: also refuse terminators inside the stolen window.
-// A verbatim-copied ret/br/blr would execute in the thunk before the
-// branch-back is reached; while semantically equivalent for leaf ret,
-// the LR-signing interaction with a copied pacibsp is unsafe.
+// Terminal register transfers inside the stolen window. These are copied
+// verbatim into the thunk (they are position-independent) and suppress the
+// appended branch-back — control never falls through them. The blr/blra*
+// call variants are additionally distinguished at relocation time and
+// refused, since they return into the window and have not been exercised.
 static int macws_insn_terminal(uint32_t i) {
     if ((i & 0xfffffc1f) == 0xd65f0000) return 1;   // ret Xn
     if (i == 0xd65f0bff || i == 0xd65f0fff) return 1; // retaa / retab
     if ((i & 0xfffffc1f) == 0xd61f0000) return 1;   // br Xn
     if ((i & 0xfffffc1f) == 0xd63f0000) return 1;   // blr Xn
+    // Authenticated register branches (arm64e), zero-discriminator forms:
+    // mask drops the Rn field (bits [9:5]); op4=11111 selects *Z encoding.
+    if ((i & 0xfffffc1f) == 0xd61f081f) return 1;   // braaz Xn
+    if ((i & 0xfffffc1f) == 0xd61f0c1f) return 1;   // brabz Xn
+    if ((i & 0xfffffc1f) == 0xd63f081f) return 1;   // blraaz Xn
+    if ((i & 0xfffffc1f) == 0xd63f0c1f) return 1;   // blrabz Xn
     if (i == 0xd69f03e0) return 1;                  // eret
     return 0;
 }
@@ -396,7 +452,25 @@ void MSHookFunction(void *symbol, void *replace, void **result) {
     const uint32_t *src = (const uint32_t *)symbol;
 
 #define MACWS_REFUSE(why) do {                                          \
-        macws_hook_log("MACWSHook: REFUSED " why "\n");                 \
+        Dl_info _macws_di;                                              \
+        if (dladdr(symbol, &_macws_di) && _macws_di.dli_fbase) {        \
+            char _macws_buf[384];                                       \
+            snprintf(_macws_buf, sizeof(_macws_buf),                    \
+                "MACWSHook: REFUSED " why " target=%p image=%s+%#llx " \
+                "sym=%s\n",                                             \
+                orig_symbol,                                            \
+                _macws_di.dli_fname ? _macws_di.dli_fname : "?",        \
+                (unsigned long long)((uintptr_t)symbol -                \
+                    (uintptr_t)_macws_di.dli_fbase),                    \
+                _macws_di.dli_sname ? _macws_di.dli_sname : "?");       \
+            macws_hook_log(_macws_buf);                                 \
+        } else {                                                        \
+            char _macws_buf[160];                                       \
+            snprintf(_macws_buf, sizeof(_macws_buf),                    \
+                "MACWSHook: REFUSED " why " target=%p\n",               \
+                orig_symbol);                                           \
+            macws_hook_log(_macws_buf);                                 \
+        }                                                               \
         if (result) *result = orig_symbol;                              \
         return;                                                         \
     } while (0)
@@ -412,12 +486,16 @@ void MSHookFunction(void *symbol, void *replace, void **result) {
     if (memcmp(src, permit->expected, 16) != 0)
         MACWS_REFUSE("prologue drift");
 
-    for (int i = 0; i < 4; i++)
-        if (macws_insn_pc_relative(src[i]) ||
-            macws_insn_terminal(src[i]))
-            MACWS_REFUSE("PC-relative/terminal in stolen window");
-
-    // Thunk: stolen bytes + branch back to symbol+16.
+    // Exact-relocation thunk. Each stolen instruction is translated to
+    // position-independent thunk code:
+    //   * position-independent insns copy verbatim;
+    //   * cbz/cbnz become an inverted-condition skip over an absolute
+    //     ldr+br pair carrying the ORIGINAL absolute target;
+    //   * terminal register branches/returns copy verbatim and suppress
+    //     the appended branch-back (control never falls through);
+    //   * blr-family insns (calls that return into the window) and every
+    //     other PC-relative class (b/bl/b.cond/tbz/adr/adrp/ldr-lit) are
+    //     refused — mis-retargeting them would silently corrupt the window.
     // Every failure path from here on must still hand back a callable
     // original — the refusal contract applies to install failures too
     // (a NULL result would crash callers that invoke *result).
@@ -426,15 +504,62 @@ void MSHookFunction(void *symbol, void *replace, void **result) {
     if (thunk == MAP_FAILED)
         MACWS_REFUSE("thunk mmap failed");
     uint32_t *tp = (uint32_t *)thunk;
-    memcpy(tp, src, 16);
-    tp[4] = 0x58000051;                              // ldr x17, #8
-    tp[5] = 0xd61f0220;                              // br x17
-    *(uint64_t *)(tp + 6) = (uint64_t)((char *)symbol + 16);
+    const uint64_t sym_pc = (uint64_t)(uintptr_t)symbol;
+    int control_leaves = 0;
+    for (int i = 0; i < 4 && !control_leaves; i++) {
+        const uint32_t insn = src[i];
+        const uint64_t pc = sym_pc + (uint64_t)i * 4;
+        if ((insn & 0x7e000000u) == 0x34000000u) {   // cbz / cbnz
+            const int32_t imm19 = ((int32_t)insn << 8) >> 13;
+            const uint64_t target = pc + (int64_t)imm19 * 4;
+            // A target inside the stolen window would land inside the
+            // patch stub once symbol[0..16) is overwritten — refuse
+            // rather than silently re-routing it.
+            if (target >= sym_pc && target < sym_pc + 16) {
+                munmap(thunk, 4096);
+                MACWS_REFUSE("cbz/cbnz target inside stolen window");
+            }
+            // invert condition; imm19=5 skips ldr+br+.quad (4 slots) and
+            // lands on the next emitted instruction
+            *tp++ = ((insn ^ (1u << 24)) & ~(0x7ffffu << 5)) | (5u << 5);
+            *tp++ = 0x58000051;                      // ldr x17, #8
+            *tp++ = 0xd61f0220;                      // br x17
+            *(uint64_t *)tp = target; tp += 2;
+        } else if (macws_insn_terminal(insn)) {
+            if ((insn & 0xfffffc1f) == 0xd63f0000 ||   // blr Xn
+                (insn & 0xfffffc1f) == 0xd63f081f ||   // blraaz Xn
+                (insn & 0xfffffc1f) == 0xd63f0c1f) {   // blrabz Xn
+                munmap(thunk, 4096);
+                MACWS_REFUSE("indirect call in stolen window");
+            }
+            *tp++ = insn;                            // verbatim
+            control_leaves = 1;
+        } else if (macws_insn_pc_relative(insn)) {
+            munmap(thunk, 4096);
+            MACWS_REFUSE("unrelocatable PC-relative in stolen window");
+        } else {
+            *tp++ = insn;                            // verbatim
+        }
+    }
+    if (!control_leaves) {
+        *tp++ = 0x58000051;                          // ldr x17, #8
+        *tp++ = 0xd61f0220;                          // br x17
+        *(uint64_t *)tp = sym_pc + 16; tp += 2;
+    }
+    const size_t thunk_used = (size_t)((char *)tp - (char *)thunk);
     if (mprotect(thunk, 4096, PROT_READ | PROT_EXEC) != 0) {
         munmap(thunk, 4096);
         MACWS_REFUSE("thunk mprotect RX failed");
     }
-    sys_icache_invalidate(thunk, 32);
+    sys_icache_invalidate(thunk, thunk_used);
+
+#ifdef MACWS_RELOC_TESTONLY
+    // Test-only thunk-inspection build: return the raw thunk before the
+    // target patch so host tests can verify emitted bytes without needing
+    // writable code pages. Never defined in production builds.
+    if (result) *result = thunk;
+    return;
+#endif
 
     // Patch: absolute branch to replace over symbol[0..16).
     // Caller responsibility: invoke at a quiescent scope (ctor /
@@ -489,8 +614,51 @@ void MSHookFunction(void *symbol, void *replace, void **result) {
 #endif
 }
 
+// Exact-class method swizzle with the classic substrate callable contract.
+//
+//   * Lookup uses class_getInstanceMethod, so a metaclass argument hooks
+//     class methods as well as an ordinary class hooks instance methods.
+//   * class_replaceMethod installs the replacement on the REQUESTED class.
+//     When the selector is only inherited, libobjc adds an override to that
+//     class instead of mutating the superclass; instances of the superclass
+//     therefore keep their original behavior.
+//   * The previously invoked IMP is published through *result BEFORE the
+//     replacement is installed, so a replacement that forwards through
+//     *result never observes an uninitialized dependency.
+//   * Missing class/selector/replacement fails closed: nothing is added
+//     with a fabricated type encoding and *result stays NULL. This is the
+//     method-level equivalent of MSHookFunction's refusal contract.
+//
+// Limits, stated rather than hidden:
+//   * There is no target-identity permit here. Objective-C methods carry no
+//     stable prologue to pin, so callers remain responsible for verifying
+//     the class name and framework version they hook.
+//   * libobjc performs its own method-cache flush inside
+//     class_replaceMethod; this provider adds no thread-quiescence protocol
+//     for calls already in flight (same limitation as MSHookFunction).
+//   * The replacement must have a compatible ABI; type encodings are
+//     validated for presence, not for signature equality.
 void MSHookMessageEx(Class _class, SEL sel, IMP imp, IMP *result) {
-    Method m = class_getInstanceMethod(_class, sel);
-    if (result) *result = m ? method_getImplementation(m) : NULL;
-    (void)imp;
+    IMP original = NULL;
+    const char *types = NULL;
+    if (_class && sel) {
+        Method m = class_getInstanceMethod(_class, sel);
+        if (m) {
+            original = method_getImplementation(m);
+            types = method_getTypeEncoding(m);
+        }
+    }
+    if (result) *result = original;
+    if (!_class || !sel || !imp || !original || !types) {
+        char _macws_buf[288];
+        snprintf(_macws_buf, sizeof(_macws_buf),
+            "MACWSHook: MSG-REFUSED %s class=%s sel=%s imp=%p\n",
+            (!_class || !sel || !imp)
+                ? "bad args" : "missing method/encoding",
+            _class ? class_getName(_class) : "(null)",
+            sel ? sel_getName(sel) : "(null)", (void *)imp);
+        macws_hook_log(_macws_buf);
+        return;
+    }
+    class_replaceMethod(_class, sel, imp, types);
 }

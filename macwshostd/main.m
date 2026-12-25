@@ -28,6 +28,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -42,13 +43,32 @@
 // left beside main.m must never shadow a newly synchronized protocol through
 // quoted-include search order.
 #include "../include/macws_control_protocol.h"
+#import "../include/macws_app_bundle.h"
+#include "../include/macws_cs2_runtime.h"
 #include "../include/macws_file_copy.h"
 #include "../include/macws_host_protocol.h"
 #include "../include/macws_steam_mach_rendezvous_protocol.h"
 #include "../include/macws_steam_semaphore_protocol.h"
 #include "../include/macws_stream_protocol.h"
 #include "../include/macws_settings_bridge_notify.h"
+#import "../include/macws_extension_catalog.h"
+#include "../include/macws_settings_paths.h"
 #include "../include/macws_power_lifecycle.h"
+
+#import "Applications/MacWSApplicationPath.h"
+#import "Applications/MacWSUserEnvironment.h"
+#import "Applications/MacWSProcessIdentity.h"
+#import "Applications/MacWSApplicationSessions.h"
+#import "Applications/MacWSLaunchChecks.h"
+#import "Applications/MacWSLaunchPresentation.h"
+#import "Applications/MacWSLaunchExit.h"
+#import "Applications/MacWSLaunchArtifacts.h"
+#import "Applications/MacWSApplicationRetirement.h"
+#import "Documents/MacWSDocumentDelivery.h"
+#import "MacWSHostLog.h"
+#import "MacWSSteamIPC.h"
+#import "Workspace/MacWSWorkspaceJobs.h"
+#import "Workspace/MacWSSessionChecks.h"
 
 extern char **environ;
 
@@ -100,13 +120,9 @@ static const char *const kWindowServerLog = "/var/jb/var/mobile/WindowServer.err
 static const char *const kSafetyTrip = "/tmp/macws_safety_trip";
 static const char *const kWorkspaceSleepState =
     "/var/mobile/Library/Logs/MacWSWorkspaceSleep.plist";
-static const char *const kWindowServerLabel =
-    "UIKitApplication:com.macwsguide.windowserver";
-static const char *const kInputLabel =
-    "UIKitApplication:com.macwsguide.input";
-static const char *const kDisplayLabel =
-    "UIKitApplication:com.macwsguide.display";
-static const char *const kDockLabel = "com.macwsguide.dock";
+static const char *const kWindowServerLabel = MACWS_WS_JOB;
+static const char *const kInputLabel = MACWS_INPUT_JOB;
+static const char *const kDisplayLabel = MACWS_DISPLAY_JOB;
 static const char *const kVSCodeLabel =
     "UIKitApplication:com.macwsguide.vscode";
 static const char *const kVSCodePlist =
@@ -217,8 +233,6 @@ static CFStringRef const kMapsHostLaunchNotification =
     CFSTR("com.macwsguide.host.launch-maps");
 static CFStringRef const kCatalystHostLaunchNotification =
     CFSTR("com.macwsguide.host.launch-catalyst");
-static pid_t WaitForRunningRootExecutable(NSString *rootPath,
-                                          NSTimeInterval timeout);
 static pid_t FindRunningSteamExecutable(void);
 static BOOL SteamPIDMatchesProductionJob(pid_t pid, NSString *actualPath);
 static void TrackApplicationSession(NSString *identifier,
@@ -230,12 +244,8 @@ static void StartWorkspacePowerCoordinator(void);
 
 static dispatch_queue_t gControlQueue;
 static dispatch_queue_t gLogQueue;
-static dispatch_queue_t gSteamSemaphoreQueue;
-static dispatch_queue_t gSteamMachRendezvousQueue;
 static dispatch_queue_t gMetalCompatQueue;
 static dispatch_queue_t gProviderFileQueue;
-static dispatch_source_t gSteamSemaphoreWaitListener;
-static int gSteamSemaphoreWaitListenerDescriptor = -1;
 static os_unfair_lock gStateLock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock gStatusJobsLock = OS_UNFAIR_LOCK_INIT;
 static BOOL gBusy;
@@ -251,9 +261,9 @@ static NSString *gActiveAppID = @"";
 // owned by gControlQueue so launch, exit observation and orphan cleanup
 // form one serialized session transaction instead of racing independent
 // one-shot repairs.
-static NSMutableDictionary<NSString *, NSMutableDictionary *> *gApplicationSessions;
+static MacWSApplicationSessions *gApplicationSessions;
 static dispatch_source_t gApplicationSupervisorTimer;
-static pid_t gObservedOrphanOverlayPID;
+static MacWSProcessGeneration gObservedOrphanOverlay;
 static CFAbsoluteTime gObservedOrphanOverlaySince;
 // Steam's overlay is discovered while a Steam session is live and then
 // followed by exact PID/path identity.  Do not rescan every process once per
@@ -270,40 +280,7 @@ static NSArray<NSDictionary *> *gSuspendedWorkspaceProcesses;
 static int gLockStateToken = -1;
 static int gScreenBlankToken = -1;
 
-typedef struct {
-    uint64_t generation;
-    uint32_t references;
-    uint32_t value;
-    BOOL unlinked;
-    // Retained for the complete POSIX generation, including after unlink.
-    // Protocol v23 makes this vnode the counter authority shared with the
-    // chroot clients; entry->value is only a synchronized log/reply mirror.
-    int stateDescriptor;
-    char name[112];
-    mach_port_t waiterPorts[32];
-    uint32_t waiterCount;
-    int waiterSockets[32];
-    uint64_t waiterSocketRequestIDs[32];
-    uint64_t waiterSocketIDs[32];
-    uint32_t waiterSocketCount;
-    uint64_t pollingWaiters[64];
-    uint8_t pollingWaiterGranted[64];
-    uint32_t pollingWaiterCount;
-} MacWSSteamSemaphoreEntry;
-
-static NSMutableDictionary<NSString *, NSValue *> *gSteamSemaphoreNames;
-static NSMutableDictionary<NSString *, NSNumber *> *gSteamMachRendezvousPorts;
-static NSMutableDictionary<NSNumber *, NSValue *> *gSteamSemaphoreGenerations;
-// name -> generation returned by the latest successful unlink. A protocol-v23
-// recreate must present that exact receipt before it may retire a name won by
-// a racing opener. This keeps ordinary O_CREAT|O_EXCL strict.
-static NSMutableDictionary<NSString *, NSNumber *> *
-    gSteamSemaphoreUnlinkReceipts;
-static uint64_t gSteamSemaphoreNextGeneration;
-static NSString *gSteamSemaphoreEpoch;
-
-static void HostLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
-static void HostLog(NSString *format, ...) {
+void HostLog(NSString *format, ...) {
     // HostLog is already the daemon's authoritative timestamped persistent
     // channel. Mirroring every Steam semaphore/rendezvous event through
     // NSLog wrote the same stream into launchd's stderr file as well; runtime
@@ -360,6 +337,46 @@ static BOOL HasExecutableFileMode(const char *path) {
     struct stat status = {0};
     return path && stat(path, &status) == 0 && S_ISREG(status.st_mode) &&
         (status.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
+}
+
+static BOOL CS2RuntimeAvailable(void) {
+    static BOOL supported;
+    static dispatch_once_t deviceOnce;
+    dispatch_once(&deviceOnce, ^{
+        char machine[32] = {0};
+        char build[32] = {0};
+        size_t machineSize = sizeof(machine), buildSize = sizeof(build);
+        supported = sysctlbyname("hw.machine", machine, &machineSize, NULL, 0) == 0 &&
+            sysctlbyname("kern.osversion", build, &buildSize, NULL, 0) == 0 &&
+            !strcmp(machine, "iPad14,5") && !strcmp(build, "20A8372");
+    });
+    if (!supported) return NO;
+
+    // Only a locally provisioned runtime advertises a shortcut. The trust
+    // check below uses the same fixed, administrator-owned code paths.
+    struct stat directory = {0};
+    if (lstat(MACWS_CS2_ROOTFS MACWS_CS2_RUNTIME, &directory) != 0 ||
+        !S_ISDIR(directory.st_mode) || directory.st_uid != 0 ||
+        (directory.st_mode & 022) != 0) return NO;
+    const char *files[] = {
+        MACWS_CS2_ROOTFS MACWS_CS2_EXECUTABLE,
+        MACWS_CS2_ROOTFS MACWS_CS2_HOOK,
+        MACWS_CS2_ROOTFS MACWS_CS2_DRIVER,
+        MACWS_CS2_ROOTFS MACWS_CS2_LOADER,
+        MACWS_CS2_ROOTFS MACWS_CS2_SDL,
+        MACWS_CS2_ROOTFS MACWS_CS2_RUNTIME "/vulkan-icd.json",
+        MACWS_CS2_ROOTFS MACWS_CS2_RUNTIME "/baseline.json",
+        MACWS_CS2_ROOTFS MACWS_CS2_RUNTIME "/loader/glibc/ld-linux-x86-64.so.2",
+    };
+    for (size_t index = 0; index < sizeof(files) / sizeof(files[0]); index++) {
+        struct stat status = {0};
+        if (lstat(files[index], &status) != 0 || !S_ISREG(status.st_mode) ||
+            status.st_uid != 0 || (status.st_mode & 022) != 0) return NO;
+    }
+    return HasExecutableFileMode(MACWS_CS2_ROOTFS MACWS_CS2_EXECUTABLE) &&
+        access(MACWS_CS2_ROOTFS MACWS_CS2_RUNTIME "/game/game/bin/linuxsteamrt64/cs2", R_OK) == 0 &&
+        access(MACWS_CS2_ROOTFS MACWS_CS2_RUNTIME "/sniper/files/lib/x86_64-linux-gnu", R_OK | X_OK) == 0 &&
+        access(MACWS_CS2_ROOTFS MACWS_CS2_STEAM_CLIENT, R_OK) == 0;
 }
 
 // Catalyst's responsible-process carrier supplies HOME explicitly, but the
@@ -701,7 +718,7 @@ static int SpawnMacOSApplication(pid_t *pid,
     if (error == 0) {
         error = posix_spawnattr_setflags(
             &attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF |
-                         POSIX_SPAWN_SETPGROUP);
+                         POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_START_SUSPENDED);
     }
     if (error == 0 && applicationProcessType) {
         error = posix_spawnattr_setprocesstype_np(
@@ -712,6 +729,18 @@ static int SpawnMacOSApplication(pid_t *pid,
                             environment ? environment : environ);
     }
     posix_spawnattr_destroy(&attributes);
+    if (error) return error;
+
+    // The child owns its PID, but cannot publish a new socket or metrics
+    // until we resume it. Do not let stale records satisfy either waiter.
+    error = MacWSPrepareLaunchArtifacts(kRootFS, *pid);
+    if (!error && kill(*pid, SIGCONT)) error = errno;
+    if (error) {
+        // No reaper has been installed for this unstarted child.
+        (void)kill(*pid, SIGKILL);
+        while (waitpid(*pid, NULL, 0) < 0 && errno == EINTR) {}
+        *pid = -1;
+    }
     return error;
 }
 
@@ -794,35 +823,18 @@ static BOOL JobHasPID(const char *label, int *pidOut) {
 static void InspectStatusJobs(int *windowServerPIDOut,
                               int *inputPIDOut,
                               int *dockPIDOut) {
-    const char *argv[] = {kLaunchctl, "list", NULL};
-    NSString *output = CaptureCommand(argv, 32768);
-    int windowServerPID = 0;
-    int inputPID = 0;
-    int dockPID = 0;
-    NSUInteger parsedRows = 0;
-    for (NSString *line in [output componentsSeparatedByCharactersInSet:
-             NSCharacterSet.newlineCharacterSet]) {
-        NSArray<NSString *> *columns = [line componentsSeparatedByString:@"\t"];
-        if (columns.count < 3) continue;
-        NSInteger pid = columns[0].integerValue;
-        if (pid <= 1) continue;
-        parsedRows++;
-        NSString *label = columns[2];
-        if ([label isEqualToString:@(kWindowServerLabel)])
-            windowServerPID = (int)pid;
-        else if ([label isEqualToString:@(kInputLabel)])
-            inputPID = (int)pid;
-        else if ([label isEqualToString:@(kDockLabel)])
-            dockPID = (int)pid;
-    }
-
+    MacWSWorkspaceJobs jobs;
+    BOOL fresh = MacWSReadWorkspaceJobs(kLaunchctl, &jobs);
+    int windowServerPID = MAX(0, jobs.server);
+    int inputPID = MAX(0, jobs.input);
+    int dockPID = MAX(0, jobs.dock);
     NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
     static int cachedWindowServerPID = 0;
     static int cachedInputPID = 0;
     static int cachedDockPID = 0;
     static NSTimeInterval cachedAt = 0;
     os_unfair_lock_lock(&gStatusJobsLock);
-    if (parsedRows != 0) {
+    if (fresh) {
         cachedWindowServerPID = windowServerPID;
         cachedInputPID = inputPID;
         cachedDockPID = dockPID;
@@ -966,7 +978,13 @@ static BOOL ReadCaptureAck(int expectedPID, uint64_t expectedGeneration,
 
 static BOOL IsSocket(const char *path) {
     struct stat st;
-    return stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
+    return lstat(path, &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
+static BOOL MacWSAppSocketReady(pid_t pid, const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISSOCK(st.st_mode) &&
+           MacWSPublishedByProcess(MacWSReadProcessGeneration(pid), &st);
 }
 
 static BOOL IsAppInputSocket(pid_t pid) {
@@ -974,7 +992,7 @@ static BOOL IsAppInputSocket(pid_t pid) {
     char path[128];
     snprintf(path, sizeof(path),
              "/var/mnt/rootfs/private/tmp/macws_app_input.%d.sock", pid);
-    return IsSocket(path);
+    return MacWSAppSocketReady(pid, path);
 }
 
 static void SetString(xpc_object_t reply, const char *key, NSString *value) {
@@ -997,8 +1015,7 @@ static NSString *ReadSmallTextFile(const char *path, NSUInteger limit) {
 
 static NSString *TailFile(const char *path, NSUInteger limit);
 
-static NSString *GUIStartStateValue(NSString *key) {
-    NSString *state = ReadSmallTextFile(kGUIStartState, 4096);
+static NSString *GUIStartStateValue(NSString *state, NSString *key) {
     NSString *prefix = [key stringByAppendingString:@"="];
     for (NSString *line in [state componentsSeparatedByCharactersInSet:
              NSCharacterSet.newlineCharacterSet]) {
@@ -1086,7 +1103,8 @@ static void AddStatus(xpc_object_t reply) {
     }
     os_unfair_lock_unlock(&gStateLock);
 
-    NSString *startupPhaseCode = GUIStartStateValue(@"phase");
+    NSString *startupPhaseCode = (startupActive || startupRetryAvailable)
+        ? GUIStartStateValue(ReadSmallTextFile(kGUIStartState, 4096), @"phase") : @"";
     if (startupActive)
         phase = StartupPhaseDisplay(startupPhaseCode);
 
@@ -1164,6 +1182,9 @@ static void AddStatus(xpc_object_t reply) {
              "/var/mnt/rootfs/Applications/Steam.app/Contents/MacOS/steam_osx") ||
          HasExecutableFileMode(
              "/var/mnt/rootfs/Users/root/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steam_osx")));
+    BOOL cs2Available = CS2RuntimeAvailable();
+    xpc_dictionary_set_bool(reply, MACWS_CONTROL_KEY_CS2_AVAILABLE, cs2Available);
+    xpc_dictionary_set_bool(reply, MACWS_CONTROL_KEY_CS2_ONLINE_AVAILABLE, cs2Available);
     xpc_dictionary_set_bool(reply, "asphalt_available", HasExecutableFileMode(
         "/var/mnt/rootfs/Applications/Asphalt.app/Contents/MacOS/Asphalt"));
 }
@@ -1352,28 +1373,64 @@ static BOOL StartGUI(BOOL experimental, NSString **message) {
     return NO;
 }
 
+// Evaluate queued START requests on the control queue, after the previous
+// transaction has finished. Only an explicitly absent WindowServer permits a
+// cold start. An incomplete live session is left intact for Repair Desktop.
+// Repair and recovery call StartGUI directly and always perform their work.
+static BOOL StartOrReuseWorkspace(BOOL experimental, NSString **message) {
+    MacWSWorkspaceJobs jobs;
+    if (!MacWSReadWorkspaceJobs(kLaunchctl, &jobs) || jobs.server == 1) {
+        HostLog(@"workspace-start action=defer reason=job-snapshot-unavailable");
+        *message = @"未能确认工作区状态，已保留当前会话，请稍后重试";
+        return NO;
+    }
+    if (jobs.server <= 0) return StartGUI(experimental, message);
+
+    NSString *state = ReadSmallTextFile(kGUIStartState, 4096);
+    if (!MacWSWorkspaceJobsLive(jobs) || !RootFSReady() ||
+        ![GUIStartStateValue(state, @"schema") isEqualToString:@"macws-gui-start-v1"] ||
+        ![GUIStartStateValue(state, @"phase") isEqualToString:@"ready"] ||
+        ![GUIStartStateValue(state, @"mode") isEqualToString:@"coexist"] ||
+        !IsSocket(kInputSocket) || !IsSocket(kVNCPointerProxySocket)) {
+        HostLog(@"workspace-start action=defer windowserver=%d reason=incomplete-session",
+                jobs.server);
+        *message = @"工作区正在变化或组件不完整，已保留会话。请稍后重试或使用修复桌面";
+        return NO;
+    }
+    HostLog(@"workspace-start action=reuse windowserver=%d input=%d display=%d dock=%d",
+            jobs.server, jobs.input, jobs.display, jobs.dock);
+    *message = @"macOS 工作区已在运行，正在使用现有会话";
+    return YES;
+}
+
 static BOOL StopGUI(NSString **message) {
+    if (![gApplicationSessions stopStandaloneApplications:message]) return NO;
+    // macos_gui.sh already stops the managed GUI jobs. Capture the two
+    // carrier processes before unloading so a later same-name process or
+    // recycled PID never inherits the old workspace's shutdown signal.
+    MacWSApplicationSessions *carriers = [MacWSApplicationSessions new];
+    for (NSString *path in @[@(kUIKitSystemExecutable),
+            @"/var/jb/Applications/MacWSCatalystLauncher.app/MacWSCatalystLauncher"]) {
+        pid_t pid = FindRunningRootExecutable(path);
+        if (pid > 1 && [RootExecutablePathForPID(pid) isEqualToString:path])
+            [carriers trackIdentifier:@"carrier" executable:path pid:pid];
+    }
     const char *argv[] = {kBash, kGUI, "stop", NULL};
     int rc = RunCommand(argv, YES);
     const char *unloadUIKitSystem[] = {
         kLaunchctl, "unload", kUIKitSystemPlist, NULL,
     };
     (void)RunCommand(unloadUIKitSystem, YES);
-    const char *appNames[] = {"GlassDemo", "Terminal", "Activity Monitor",
-                              "Finder", "System Settings", "Maps",
-                              "Amadine", "Microsoft Word", "Microsoft Excel",
-                              "Microsoft PowerPoint",
-                              "MacWSCatalystLauncher", "UIKitSystem"};
-    for (NSUInteger i = 0; i < sizeof(appNames) / sizeof(appNames[0]); i++) {
-        const char *killArgv[] = {kKillall, "-9", appNames[i], NULL};
-        (void)RunCommand(killArgv, YES);
+    for (MacWSApplicationSession *carrier in carriers.snapshot) {
+        if ([RootExecutablePathForPID(carrier.pid) isEqualToString:carrier.rootPath] &&
+            carrier.matchesLiveProcess) (void)kill(carrier.pid, SIGKILL);
     }
     os_unfair_lock_lock(&gStateLock);
     gActiveAppPID = 0;
     gActiveAppID = @"";
     os_unfair_lock_unlock(&gStateLock);
     [gApplicationSessions removeAllObjects];
-    gObservedOrphanOverlayPID = 0;
+    gObservedOrphanOverlay = (MacWSProcessGeneration){0};
     gObservedOrphanOverlaySince = 0;
     gKnownSteamOverlayPID = 0;
     gKnownStrayPID = 0;
@@ -1411,108 +1468,111 @@ static const AllowedApp kAllowedApps[] = {
     {"sublime", "/Applications/Sublime Text.app/Contents/MacOS/sublime_text", "/var/mobile/Library/Logs/SublimeText.host.log"},
 };
 
-static BOOL IsThirdPartyAppIdentifier(const char *identifier) {
-    return identifier &&
-        (strcmp(identifier, "amadine") == 0 ||
-         strcmp(identifier, "word") == 0 ||
-         strcmp(identifier, "excel") == 0 ||
-         strcmp(identifier, "powerpoint") == 0 ||
-         strcmp(identifier, "sublime") == 0);
+// Only report the bundle selected by the shortcut. Do not use the last
+// successfully launched process or search other apps with the same name.
+static NSString *ShortcutBundleForInspection(const char *identifier) {
+    if (!identifier) return nil;
+    const char *path = NULL;
+    if (!strcmp(identifier, "vscode")) path = kVSCodeExecutable;
+    else if (!strcmp(identifier, "weather")) path = kWeatherExecutable;
+    else if (!strcmp(identifier, "steam")) path = kSteamOuterExecutable;
+    else if (!strcmp(identifier, "asphalt")) path = kAsphaltExecutable;
+    for (size_t i = 0; !path && i < sizeof(kAllowedApps) / sizeof(kAllowedApps[0]); i++)
+        if (!strcmp(identifier, kAllowedApps[i].identifier)) path = kAllowedApps[i].rootPath;
+    if (!path) return nil;
+    NSString *bundle = @(path).stringByDeletingLastPathComponent
+        .stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    return [bundle.pathExtension.lowercaseString isEqual:@"app"] ? bundle : nil;
 }
 
-// A native Host launch is complete when AppInputBridge has published at least
-// one real NSWindow descriptor. This replaces the VNC framebuffer
-// acknowledgement, which is intentionally absent from the localhost-only
-// pointer-proxy job selected by `start --no-vnc`.
-static uint64_t ReadWindowMetricsGeneration(pid_t pid) {
+// Ordinary catalog apps and explicit paths use the same launch transaction.
+static BOOL UsesGenericAppLaunch(const char *identifier, NSString *path) {
+    return !strcmp(identifier, "custom-path") || [path hasPrefix:@"/Applications/"] ||
+        [path hasPrefix:@MACWS_USER_APP_ROOT];
+}
+
+// A native Host launch needs an independently presentable AppKit window.
+// Readiness, workspace panel fallback and preservation of existing UI are
+// separate decisions made from the same owner-validated publication.
+static MacWSLaunchPresentation ReadLaunchPresentation(
+        pid_t pid, uint32_t requiredFlags, uint64_t after) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path),
              "/var/mnt/rootfs/private/tmp/macws_window_metrics.%d.bin", pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    MacWSWindowMetricsHeader header = {0};
-    struct stat st = {0};
-    ssize_t count = read(fd, &header, sizeof(header));
-    BOOL valid = fstat(fd, &st) == 0 &&
-        count == (ssize_t)sizeof(header) &&
-        st.st_size >= (off_t)sizeof(header) &&
-        MacWSWindowMetricsAreValid(&header, (size_t)st.st_size);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return (MacWSLaunchPresentation){0};
+    MacWSLaunchPresentation result =
+        MacWSInspectLaunchPresentation(fd, pid, requiredFlags, after);
     close(fd);
-    return valid ? header.generation : 0;
+    return result;
+}
+
+static uint64_t ReadWindowMetricsGeneration(pid_t pid) {
+    return ReadLaunchPresentation(pid, 0, 0).generation;
+}
+
+// A failed launch or reopen can leave a dialog waiting for user input.
+// Recheck the exact current publication before automatic windowless
+// recovery. Do not report readiness or retire a window's owner here.
+static BOOL PreservePresentedApplication(pid_t pid, NSString **message) {
+    if (!ReadLaunchPresentation(pid, MacWSStreamWindowVisible, 0).preserveOwner)
+        return NO;
+    if (message) *message = @"已保留应用，请在完整工作区查看现有窗口或对话框。";
+    HostLog(@"launch-app preserve pid=%d reason=published-ui", pid);
+    return YES;
 }
 
 static BOOL WaitForWindowMetricsFlagsAfterGeneration(
         pid_t pid, NSTimeInterval timeout, uint32_t requiredFlags,
-        uint64_t minimumGenerationExclusive, int *exitStatusOut) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path),
-             "/var/mnt/rootfs/private/tmp/macws_window_metrics.%d.bin", pid);
+        uint64_t minimumGenerationExclusive, MacWSLaunchExit *exitOut,
+        BOOL *workspacePanel) {
+    if (workspacePanel) *workspacePanel = NO;
     // AppInputBridge removes this PID-scoped sidecar in the target process's
     // constructor before it starts publishing.  Removing it here races a
     // process that is already running (notably a reused VS Code launch): its
     // unchanged-window fast path would then have no reason to recreate the
     // file, turning a healthy window into a 30-second false timeout.
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
-    while (deadline.timeIntervalSinceNow > 0) {
-        int status = 0;
-        pid_t waited = waitpid(pid, &status, WNOHANG);
-        if (waited == pid) {
-            if (exitStatusOut) *exitStatusOut = status;
-            return NO;
-        }
+    if (timeout <= 0) return NO;
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) +
+        (uint64_t)(timeout * NSEC_PER_SEC);
+    // A reopen can publish its next generation within one frame. Back off
+    // to the normal startup cadence instead of polling every frame.
+    useconds_t delay = minimumGenerationExclusive ? 16000 : 100000;
+    while (clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline) {
+        if (MacWSTryReapLaunch(pid, exitOut)) return NO;
 
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            struct stat st = {0};
-            MacWSWindowMetricsHeader header = {0};
-            ssize_t count = read(fd, &header, sizeof(header));
-            BOOL valid = fstat(fd, &st) == 0 &&
-                count == (ssize_t)sizeof(header) &&
-                st.st_size >= (off_t)sizeof(header) &&
-                MacWSWindowMetricsAreValid(&header, (size_t)st.st_size);
-            BOOL ready = NO;
-            if (valid &&
-                (minimumGenerationExclusive == 0 ||
-                 header.generation > minimumGenerationExclusive)) {
-                // NSApplication.windows retains ordered-out panels and other
-                // invisible objects after the last user window closes.
-                // Runtime-confirmed with Terminal after Scene discard: the
-                // sidecar still had entries while displayd's validated
-                // catalog had no window for that PID. A launch is reusable
-                // only when at least one real AppKit window is visible.
-                for (uint32_t index = 0; index < header.entryCount; index++) {
-                    MacWSWindowMetricsEntry entry = {0};
-                    off_t offset = (off_t)header.size +
-                        (off_t)index * header.entrySize;
-                    if (pread(fd, &entry, header.entrySize, offset) !=
-                            (ssize_t)header.entrySize)
-                        break;
-                    if ((entry.flags & requiredFlags) == requiredFlags) {
-                        ready = YES;
-                        break;
-                    }
-                }
-            }
-            close(fd);
-            if (ready) return YES;
+        MacWSLaunchPresentation current =
+            ReadLaunchPresentation(pid, requiredFlags, minimumGenerationExclusive);
+        if (current.scene) return YES;
+        if (workspacePanel && requiredFlags == MacWSStreamWindowVisible &&
+            current.workspacePanel) {
+            *workspacePanel = YES;
+            return YES;
         }
-        usleep(100000);
+        // The initial-window race gives us only 50 ms before checking the
+        // AppInput endpoint. Include time spent reading the metrics file.
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (now >= deadline) break;
+        uint64_t remaining = (deadline - now) / NSEC_PER_USEC;
+        if (!remaining) break;
+        usleep((useconds_t)MIN(remaining, delay));
+        delay = MIN(delay * 2, 100000u);
     }
     return NO;
 }
 
 static BOOL WaitForWindowMetricsFlags(pid_t pid, NSTimeInterval timeout,
                                       uint32_t requiredFlags,
-                                      int *exitStatusOut) {
+                                      MacWSLaunchExit *exitOut) {
     return WaitForWindowMetricsFlagsAfterGeneration(
-        pid, timeout, requiredFlags, 0, exitStatusOut);
+        pid, timeout, requiredFlags, 0, exitOut, NULL);
 }
 
 static BOOL WaitForWindowMetrics(pid_t pid, NSTimeInterval timeout,
-                                 int *exitStatusOut) {
+                                 MacWSLaunchExit *exitOut) {
     return WaitForWindowMetricsFlags(pid, timeout,
                                      MacWSStreamWindowVisible,
-                                     exitStatusOut);
+                                     exitOut);
 }
 
 // launchd reaps macwshostd itself, but a successfully launched macOS app is
@@ -1525,6 +1585,7 @@ static BOOL WaitForWindowMetrics(pid_t pid, NSTimeInterval timeout,
 // WNOHANG exit witness while guaranteeing every long-lived app is reaped.
 static void BeginApplicationChildReaper(pid_t pid, NSString *identifier) {
     if (pid <= 1) return;
+    MacWSApplicationSession *owner = [gApplicationSessions sessionForPID:pid];
     NSString *identifierCopy = [identifier copy] ?: @"app";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         int status = 0;
@@ -1541,6 +1602,8 @@ static void BeginApplicationChildReaper(pid_t pid, NSString *identifier) {
             HostLog(@"launch-app reaped id=%@ pid=%d result=%@",
                     identifierCopy, pid, result);
             dispatch_async(gControlQueue, ^{
+                // A delayed callback may arrive after PID reuse or a restart.
+                if (!owner || [gApplicationSessions sessionForPID:pid] != owner) return;
                 ApplicationSessionObservedExit(
                     pid, identifierCopy,
                     [@"waitpid:" stringByAppendingString:result]);
@@ -1552,7 +1615,8 @@ static void BeginApplicationChildReaper(pid_t pid, NSString *identifier) {
     });
 }
 
-static BOOL WaitForAppInputEndpoint(pid_t pid, NSTimeInterval timeout) {
+static BOOL WaitForLaunchEndpoint(pid_t pid, NSTimeInterval timeout,
+                                  MacWSLaunchExit *launch) {
     if (pid <= 1) return NO;
     char path[PATH_MAX] = {0};
     int length = snprintf(path, sizeof(path),
@@ -1560,21 +1624,27 @@ static BOOL WaitForAppInputEndpoint(pid_t pid, NSTimeInterval timeout) {
     if (length <= 0 || (size_t)length >= sizeof(path)) return NO;
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
     while (deadline.timeIntervalSinceNow > 0) {
-        if (access(path, F_OK) == 0) return YES;
-        if (kill(pid, 0) != 0 && errno == ESRCH) return NO;
-        usleep(50000);
+        if (launch && launch->child == pid) {
+            if (MacWSTryReapLaunch(pid, launch)) return NO;
+        } else if (kill(pid, 0) != 0 && errno == ESRCH) return NO;
+        if (MacWSAppSocketReady(pid, path)) return YES;
+        NSTimeInterval left = deadline.timeIntervalSinceNow;
+        if (left > 0) usleep((useconds_t)(MIN(left, 0.05) * 1000000));
     }
     return NO;
 }
 
-// Race two real readiness witnesses instead of withholding the launch event
-// for three seconds: a window may already exist, otherwise send exactly one
-// native reopen as soon as the target's input endpoint has been published.
+static BOOL WaitForAppInputEndpoint(pid_t pid, NSTimeInterval timeout) {
+    return WaitForLaunchEndpoint(pid, timeout, NULL);
+}
+
+// Race the first window against application readiness without a fixed grace
+// period. User-library launches also need a main-queue publication (below).
 // Runtime-confirmed 2026-09-12: Excel 21855, PowerPoint 23558 and Sublime
 // 23729 waited ~3.05 s before application-reopen was sent. No visible metrics
 // or protocol checks are relaxed by this admission policy.
 static BOOL WaitForInitialApplicationWindow(pid_t pid, NSTimeInterval timeout,
-                                            int *exitStatusOut);
+                                            MacWSLaunchExit *exitOut, BOOL *workspacePanel);
 
 static BOOL SendAppInputRecord(pid_t pid, MacWSInputRecord *record,
                                int *errorOut) {
@@ -1614,8 +1684,9 @@ static BOOL SendAppInputRecord(pid_t pid, MacWSInputRecord *record,
 // Ask that exact AppKit process to resolve and perform its standard enabled
 // Command-N menu target/action, then require a visible-window metrics witness.
 // This is the missing launch action, not a synthetic window or uptime check.
-static BOOL RequestFinderBrowserWindow(pid_t pid, NSTimeInterval timeout) {
-    if (!WaitForAppInputEndpoint(pid, MIN(timeout, 5.0))) {
+static BOOL RequestFinderBrowserWindow(pid_t pid, NSTimeInterval timeout,
+                                       MacWSLaunchExit *launch) {
+    if (!WaitForLaunchEndpoint(pid, MIN(timeout, 5.0), launch)) {
         HostLog(@"finder-bootstrap pid=%d result=no-appinput-endpoint", pid);
         return NO;
     }
@@ -1637,10 +1708,9 @@ static BOOL RequestFinderBrowserWindow(pid_t pid, NSTimeInterval timeout) {
     HostLog(@"finder-bootstrap pid=%d action=appkit-command-n sent=%@ "
             "errno=%d", pid, sent ? @"YES" : @"NO", sendError);
     if (!sent) return NO;
-    int exitStatus = -1;
-    BOOL ready = WaitForWindowMetrics(pid, timeout, &exitStatus);
+    BOOL ready = WaitForWindowMetrics(pid, timeout, launch);
     HostLog(@"finder-bootstrap pid=%d result=%@ exit-status=%d", pid,
-            ready ? @"window-ready" : @"no-visible-window", exitStatus);
+            ready ? @"window-ready" : @"no-visible-window", launch ? launch->status : -1);
     return ready;
 }
 
@@ -1652,8 +1722,9 @@ static BOOL RequestFinderBrowserWindow(pid_t pid, NSTimeInterval timeout) {
 // at (239,87,715x625), then waits for the ordinary reopen lifecycle before
 // ordering it on screen. Deliver that exact public NSApplicationDelegate
 // lifecycle inside the owning process and require a visible metrics entry.
-static BOOL RequestApplicationReopen(pid_t pid, NSTimeInterval timeout) {
-    if (!WaitForAppInputEndpoint(pid, MIN(timeout, 5.0))) {
+static BOOL ReopenForPresentation(pid_t pid, NSTimeInterval timeout,
+                                  BOOL *workspacePanel, MacWSLaunchExit *exitOut) {
+    if (!WaitForLaunchEndpoint(pid, MIN(timeout, 5.0), exitOut)) {
         HostLog(@"application-reopen pid=%d result=no-appinput-endpoint", pid);
         return NO;
     }
@@ -1674,34 +1745,46 @@ static BOOL RequestApplicationReopen(pid_t pid, NSTimeInterval timeout) {
     HostLog(@"application-reopen pid=%d sent=%@ errno=%d",
             pid, sent ? @"YES" : @"NO", sendError);
     if (!sent) return NO;
-    int exitStatus = -1;
     BOOL ready = WaitForWindowMetricsFlagsAfterGeneration(
         pid, timeout, MacWSStreamWindowVisible, previousGeneration,
-        &exitStatus);
+        exitOut, workspacePanel);
     HostLog(@"application-reopen pid=%d result=%@ previous-generation=%llu "
             "current-generation=%llu exit-status=%d", pid,
             ready ? @"window-ready" : @"no-visible-window",
             (unsigned long long)previousGeneration,
-            (unsigned long long)ReadWindowMetricsGeneration(pid), exitStatus);
+            (unsigned long long)ReadWindowMetricsGeneration(pid), exitOut ? exitOut->status : -1);
     return ready;
 }
 
+static BOOL RequestApplicationReopen(pid_t pid, NSTimeInterval timeout) {
+    return ReopenForPresentation(pid, timeout, NULL, NULL);
+}
+
 static BOOL WaitForInitialApplicationWindow(pid_t pid, NSTimeInterval timeout,
-                                            int *exitStatusOut) {
+                                            MacWSLaunchExit *exitOut, BOOL *workspacePanel) {
     CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + timeout;
     char endpoint[PATH_MAX];
     snprintf(endpoint, sizeof(endpoint),
         "/var/mnt/rootfs/private/tmp/macws_app_input.%d.sock", pid);
     while (CFAbsoluteTimeGetCurrent() < deadline) {
+        // The constructor binds the socket before the main queue has entered
+        // AppKit. PID 25404 received reopen at generation 0 and never produced
+        // a window in the first transaction. Wait for one valid AppKit snapshot
+        // from a new user-library child, even if it is empty. Sample *before*
+        // the window check so an already visible first window wins the race.
+        BOOL waitForAppKit = workspacePanel && exitOut && exitOut->child == pid;
+        BOOL canReopen = !waitForAppKit || ReadWindowMetricsGeneration(pid) != 0;
         NSTimeInterval remaining = deadline - CFAbsoluteTimeGetCurrent();
-        if (WaitForWindowMetrics(pid, MIN(remaining, 0.05), exitStatusOut))
+        if (WaitForWindowMetricsFlagsAfterGeneration(pid, MIN(remaining, 0.05),
+                MacWSStreamWindowVisible, 0, exitOut, workspacePanel))
             return YES;
-        if (exitStatusOut && *exitStatusOut >= 0) return NO;
-        if (IsSocket(endpoint)) {
+        if (exitOut && exitOut->status >= 0) return NO;
+        if (canReopen && MacWSAppSocketReady(pid, endpoint)) {
             remaining = deadline - CFAbsoluteTimeGetCurrent();
             if (remaining <= 0) return NO;
-            HostLog(@"launch-app lifecycle-ready pid=%d route=endpoint-driven-reopen", pid);
-            return RequestApplicationReopen(pid, remaining);
+            HostLog(@"launch-app lifecycle-ready pid=%d route=%s", pid,
+                    waitForAppKit ? "appkit-ready-reopen" : "endpoint-driven-reopen");
+            return ReopenForPresentation(pid, remaining, workspacePanel, exitOut);
         }
     }
     return NO;
@@ -1715,17 +1798,13 @@ static BOOL WaitForInitialApplicationWindow(pid_t pid, NSTimeInterval timeout,
 // path; an unrelated ExtensionKit child cannot satisfy this witness.
 static pid_t FindRunningSettingsExtension(NSString **executableOut) {
     typedef int (*MacWSProcListPIDs)(uint32_t, uint32_t, void *, int);
-    typedef int (*MacWSProcPIDPath)(int, void *, uint32_t);
     static MacWSProcListPIDs procListPIDs;
-    static MacWSProcPIDPath procPIDPath;
     static dispatch_once_t procOnce;
     dispatch_once(&procOnce, ^{
         procListPIDs = (MacWSProcListPIDs)dlsym(
             RTLD_DEFAULT, "proc_listpids");
-        procPIDPath = (MacWSProcPIDPath)dlsym(
-            RTLD_DEFAULT, "proc_pidpath");
     });
-    if (!procListPIDs || !procPIDPath) return 0;
+    if (!procListPIDs) return 0;
 
     int capacity = procListPIDs(1 /* PROC_ALL_PIDS */, 0, NULL, 0);
     if (capacity <= 0) return 0;
@@ -1733,51 +1812,21 @@ static pid_t FindRunningSettingsExtension(NSString **executableOut) {
     if (!pids) return 0;
     int bytes = procListPIDs(1, 0, pids, capacity);
     int count = bytes > 0 ? bytes / (int)sizeof(pid_t) : 0;
-    NSString *const rootPrefix = @"/System/Library/ExtensionKit/Extensions/";
-    NSString *const hostPrefix =
-        @"/var/mnt/rootfs/System/Library/ExtensionKit/Extensions/";
-    NSString *const privateHostPrefix =
-        @"/private/var/mnt/rootfs/System/Library/ExtensionKit/Extensions/";
-    NSString *const executableMarker = @".appex/Contents/MacOS/";
     pid_t found = 0;
     for (int index = 0; index < count; index++) {
         pid_t pid = pids[index];
         if (pid <= 1 || pid == getpid()) continue;
-        char processPath[4096] = {0};
-        if (procPIDPath(pid, processPath, sizeof(processPath)) <= 0)
-            continue;
-        NSString *candidate = [NSString stringWithUTF8String:processPath];
-        NSString *rootPath = nil;
-        if ([candidate hasPrefix:rootPrefix]) {
-            rootPath = candidate;
-        } else if ([candidate hasPrefix:hostPrefix] ||
-                   [candidate hasPrefix:privateHostPrefix]) {
-            rootPath = [candidate substringFromIndex:
-                [candidate hasPrefix:privateHostPrefix]
-                    ? @"/private/var/mnt/rootfs".length
-                    : @"/var/mnt/rootfs".length];
-        } else {
-            continue;
-        }
-        if ([rootPath containsString:@".."] ||
-            ![rootPath containsString:executableMarker] ||
-            [rootPath hasSuffix:executableMarker]) continue;
-        NSRange marker = [rootPath rangeOfString:executableMarker];
-        if (marker.location == NSNotFound) continue;
-        NSUInteger appexEnd = marker.location + @".appex".length;
-        NSString *bundleRoot = [rootPath substringToIndex:appexEnd];
-        NSString *infoPath = [@"/var/mnt/rootfs"
-            stringByAppendingFormat:@"%@/Contents/Info.plist", bundleRoot];
-        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
-            infoPath];
-        NSDictionary *attributes = [info[@"EXAppExtensionAttributes"]
-            isKindOfClass:NSDictionary.class]
-                ? info[@"EXAppExtensionAttributes"] : nil;
-        NSString *extensionPoint = [attributes[@"EXExtensionPointIdentifier"]
-            isKindOfClass:NSString.class]
-                ? attributes[@"EXExtensionPointIdentifier"] : nil;
-        if (![extensionPoint isEqualToString:
-                @"com.apple.Settings.extension.ui"]) continue;
+        NSString *rootPath = RootExecutablePathForPID(pid);
+        const char *path = rootPath.UTF8String;
+        if (!MacWSIsStockSettingsExecutable(path)) continue;
+        NSString *contents = rootPath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+        NSString *host = [@(kRootFS) stringByAppendingString:contents];
+        int fd = open(host.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+        NSDictionary *info = fd < 0 ? nil : MacWSReadAppManifest(fd);
+        if (fd >= 0) close(fd);
+        if (!MacWSExtensionIdentifier(info, @MACWS_SETTINGS_POINT).length) continue;
+        NSString *declared = MacWSBundleExecutableName(info);
+        if (info[@"CFBundleExecutable"] && ![declared isEqual:rootPath.lastPathComponent]) continue;
         if (kill(pid, 0) != 0 && errno != EPERM) continue;
         found = pid;
         if (executableOut) *executableOut = rootPath;
@@ -1787,25 +1836,25 @@ static pid_t FindRunningSettingsExtension(NSString **executableOut) {
     return found;
 }
 
-// System Settings' SwiftUI shell can publish a real visible NSWindow before
-// ExtensionKit has supplied the selected remote preference pane. Require both
-// halves of the stock transaction: a fresh shell-window generation
-// (RequestApplicationReopen above) and one real, metadata-validated Ventura
-// Settings extension executable launched by ExtensionKit. This does not
-// synthesize content or convert an extension error into success.
-static BOOL WaitForSystemSettingsContent(NSTimeInterval timeout) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+// The foreground pane can still be blank while a background pane runs.
+// This is a prerequisite only. Never advertise it as rendered content or
+// use a failed service check to discard a shell with a live window.
+static BOOL CheckSettingsExtensionProcess(pid_t owner, NSTimeInterval timeout,
+                                          NSString **message) {
+    NSProcessInfo *clock = NSProcessInfo.processInfo;
+    NSTimeInterval deadline = clock.systemUptime + timeout;
     do {
         NSString *executable = nil;
         pid_t extensionPID = FindRunningSettingsExtension(&executable);
         if (extensionPID > 1) {
-            HostLog(@"system-settings content result=settings-extension-ready "
-                    "pid=%d executable=%@", extensionPID, executable);
+            HostLog(@"system-settings extension owner=%d result=process-observed "
+                    "pid=%d executable=%@ content=unverified", owner, extensionPID, executable);
             return YES;
         }
         usleep(100000);
-    } while (deadline.timeIntervalSinceNow > 0);
-    HostLog(@"system-settings content result=missing-settings-extension");
+    } while (clock.systemUptime < deadline);
+    HostLog(@"system-settings extension owner=%d result=missing-process", owner);
+    *message = @"系统设置已创建窗口，但未检测到设置面板进程。请稍后重试。";
     return NO;
 }
 
@@ -1899,57 +1948,6 @@ static BOOL VSCodeLogContainsCommandBufferFailureAfter(off_t startOffset) {
                      "Internal Error");
 }
 
-// Return an already-running instance of this exact chroot executable. App
-// identity is the resolved executable path, not a display name or p_comm:
-// those can collide and would make a different application steal the Scene.
-// proc_pidpath may expose either the process's chroot-relative macOS path or
-// the iOS host path, depending on which kernel image supplied the caller.
-static pid_t FindRunningRootExecutable(NSString *rootPath) {
-    if (!rootPath.length) return 0;
-    typedef int (*MacWSProcListPIDs)(uint32_t, uint32_t, void *, int);
-    typedef int (*MacWSProcPIDPath)(int, void *, uint32_t);
-    static MacWSProcListPIDs procListPIDs;
-    static MacWSProcPIDPath procPIDPath;
-    static dispatch_once_t procOnce;
-    dispatch_once(&procOnce, ^{
-        procListPIDs = (MacWSProcListPIDs)dlsym(
-            RTLD_DEFAULT, "proc_listpids");
-        procPIDPath = (MacWSProcPIDPath)dlsym(
-            RTLD_DEFAULT, "proc_pidpath");
-    });
-    if (!procListPIDs || !procPIDPath) return 0;
-    NSString *hostPath = [@("/var/mnt/rootfs")
-        stringByAppendingString:rootPath];
-    char canonicalHostPath[PATH_MAX] = {0};
-    if (realpath(hostPath.fileSystemRepresentation, canonicalHostPath)) {
-        hostPath = [NSString stringWithUTF8String:canonicalHostPath];
-    }
-    const uint32_t allPIDs = 1; // PROC_ALL_PIDS from Darwin libproc.h
-    int capacity = procListPIDs(allPIDs, 0, NULL, 0);
-    if (capacity <= 0) return 0;
-    pid_t *pids = calloc(1, (size_t)capacity);
-    if (!pids) return 0;
-    int bytes = procListPIDs(allPIDs, 0, pids, capacity);
-    int count = bytes > 0 ? bytes / (int)sizeof(pid_t) : 0;
-    pid_t found = 0;
-    for (int index = 0; index < count; index++) {
-        pid_t pid = pids[index];
-        if (pid <= 1 || pid == getpid()) continue;
-        char processPath[4096] = {0};
-        if (procPIDPath(pid, processPath, sizeof(processPath)) <= 0)
-            continue;
-        NSString *candidate = [NSString stringWithUTF8String:processPath];
-        if (![candidate isEqualToString:rootPath] &&
-            ![candidate isEqualToString:hostPath]) continue;
-        if (kill(pid, 0) == 0 || errno == EPERM) {
-            found = pid;
-            break;
-        }
-    }
-    free(pids);
-    return found;
-}
-
 // Observe the target's exit without mutating Dock. Runtime log
 // 1788447667.111..1788447668.038 proves the old "refresh" implementation sent
 // SIGTERM to healthy Dock PID 72537 after VS Code PID 65948 had already exited,
@@ -1982,55 +1980,6 @@ static BOOL RefreshDockAfterProcessExit(pid_t targetPID, NSString **message) {
             targetPID);
     *message = @"应用已退出；Dock 保持运行";
     return YES;
-}
-
-static NSString *RootExecutablePathForPID(pid_t pid) {
-    if (pid <= 1) return nil;
-    typedef int (*MacWSProcPIDPath)(int, void *, uint32_t);
-    static MacWSProcPIDPath procPIDPath;
-    static dispatch_once_t procOnce;
-    dispatch_once(&procOnce, ^{
-        procPIDPath = (MacWSProcPIDPath)dlsym(
-            RTLD_DEFAULT, "proc_pidpath");
-    });
-    if (!procPIDPath) return nil;
-    char processPath[PATH_MAX] = {0};
-    if (procPIDPath(pid, processPath, sizeof(processPath)) <= 0) return nil;
-    NSString *path = [NSString stringWithUTF8String:processPath];
-    // proc_pidpath() canonicalizes the bind-mounted macOS root differently
-    // across iOS vnode generations. Runtime-confirmed on 2026-08-22: the
-    // VS Code PID 61312 resolved through `/private/var/mnt/rootfs/...`, while
-    // the supervisor had stored `/Applications/...`; treating those as two
-    // identities produced a false exit one second after a healthy launch.
-    // Strip either spelling before comparing the executable identity.
-    static NSArray<NSString *> *hostRoots;
-    static dispatch_once_t rootsOnce;
-    dispatch_once(&rootsOnce, ^{
-        hostRoots = @[@"/private/var/mnt/rootfs", @"/var/mnt/rootfs"];
-    });
-    for (NSString *hostRoot in hostRoots) {
-        if (![path hasPrefix:[hostRoot stringByAppendingString:@"/"]])
-            continue;
-        path = [path substringFromIndex:hostRoot.length];
-        break;
-    }
-    // Runtime-confirmed by MacWSHostd.log at 1787515957.282: a rootless
-    // native executable launched through `/var/jb/usr/...` is reported by
-    // proc_pidpath as
-    // `/private/preboot/<hash>/dopamine-*/procursus/usr/...`.  Normalize the
-    // real rootless mount to its stable public alias before applying exact
-    // executable allowlists.  Require both the private-preboot root and the
-    // `/procursus/` component so an unrelated path containing that word
-    // cannot acquire a native-service identity.
-    if ([path hasPrefix:@"/private/preboot/"]) {
-        NSRange procursus = [path rangeOfString:@"/procursus/"];
-        if (procursus.location != NSNotFound) {
-            NSString *suffix = [path substringFromIndex:
-                NSMaxRange(procursus) - 1];
-            path = [@"/var/jb" stringByAppendingString:suffix];
-        }
-    }
-    return path;
 }
 
 static BOOL QueryScreenLocked(BOOL *knownOut) {
@@ -2186,14 +2135,12 @@ static NSArray<NSDictionary *> *CollectWorkspaceApplicationProcesses(void) {
         AddWorkspaceProcessAndDescendants(processes, pid, label);
     }
 
-    for (NSDictionary *session in gApplicationSessions.allValues) {
-        pid_t pid = (pid_t)[session[@"pid"] intValue];
-        NSString *identifier = session[@"identifier"] ?: @"application";
+    for (MacWSApplicationSession *session in gApplicationSessions.snapshot) {
+        if (!session.matchesLiveProcess) continue;
+        pid_t pid = session.pid;
+        NSString *identifier = session.identifier ?: @"application";
         AddWorkspaceProcessAndDescendants(processes, pid, identifier);
     }
-    if (gActiveAppPID > 1)
-        AddWorkspaceProcessAndDescendants(
-            processes, gActiveAppPID, gActiveAppID ?: @"active-application");
 
     return [processes.allValues sortedArrayUsingComparator:
         ^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
@@ -2352,7 +2299,7 @@ static void StartWorkspacePowerCoordinator(void) {
 // Steam Helper child owns the AppKit window and AppInputBridge endpoint.  Do
 // not scan by process name: CEF renderer/GPU helpers have the same executable,
 // and a helper left by a different Steam generation must not satisfy launch.
-static pid_t FindSteamUIProcess(pid_t steamPID, BOOL requireVisibleWindow) {
+static pid_t FindSteamUIProcess(pid_t steamPID, BOOL requireScene) {
     if (steamPID <= 1) return 0;
     typedef int (*MacWSProcListChildPIDs)(pid_t, void *, int);
     static MacWSProcListChildPIDs procListChildPIDs;
@@ -2379,9 +2326,13 @@ static pid_t FindSteamUIProcess(pid_t steamPID, BOOL requireVisibleWindow) {
         if (![path isEqualToString:@(kSteamUIExecutable)]) continue;
         errno = 0;
         if (kill(child, 0) != 0 && errno == ESRCH) continue;
-        if (!requireVisibleWindow) return child;
-        int exitStatus = -1;
-        if (WaitForWindowMetrics(child, 0.11, &exitStatus)) return child;
+        if (requireScene) {
+            if (WaitForWindowMetrics(child, 0.11, NULL)) return child;
+        } else if (ReadLaunchPresentation(child, MacWSStreamWindowVisible, 0).preserveOwner) {
+            // A helper with a dialog may need input in the full desktop even
+            // though it cannot satisfy a standalone Scene request.
+            return child;
+        }
     }
     return 0;
 }
@@ -2398,32 +2349,34 @@ static pid_t WaitForSteamUIProcess(pid_t steamPID, NSTimeInterval timeout) {
     return 0;
 }
 
-static NSString *ApplicationSessionIdentifierForPath(NSString *rootPath) {
-    if (!rootPath.length) return @"app";
+// Routes are derived from the canonical guest executable only. A newly
+// imported bundle with the same name must retain its own user identity.
+static const char *ShortcutForGuestExecutable(NSString *rootPath) {
     if ([rootPath isEqualToString:@(kVSCodeExecutable)] ||
-        [rootPath isEqualToString:@(kVSCodeBundleExecutable)]) return @"vscode";
+        [rootPath isEqualToString:@(kVSCodeBundleExecutable)]) return "vscode";
     if ([rootPath isEqualToString:@(kSteamOuterExecutable)] ||
-        [rootPath isEqualToString:@(kSteamLiveExecutable)]) return @"steam";
-    if ([rootPath isEqualToString:@(kMapsExecutable)]) return @"maps";
-    if ([rootPath isEqualToString:@(kWeatherExecutable)]) return @"weather";
-    if ([rootPath isEqualToString:@(kAsphaltExecutable)]) return @"asphalt";
+        [rootPath isEqualToString:@(kSteamLiveExecutable)]) return "steam";
+    if ([rootPath isEqualToString:@(kWeatherExecutable)]) return "weather";
+    if ([rootPath isEqualToString:@(kAsphaltExecutable)]) return "asphalt";
     for (NSUInteger index = 0;
          index < sizeof(kAllowedApps) / sizeof(kAllowedApps[0]); index++) {
         if ([rootPath isEqualToString:@(kAllowedApps[index].rootPath)])
-            return @(kAllowedApps[index].identifier);
+            return kAllowedApps[index].identifier;
     }
+    return NULL;
+}
+
+static NSString *ApplicationSessionIdentifierForPath(NSString *rootPath) {
+    if (!rootPath.length) return @"app";
+    const char *shortcut = ShortcutForGuestExecutable(rootPath);
+    if (shortcut) return @(shortcut);
+    if ([rootPath isEqualToString:@MACWS_CS2_EXECUTABLE]) return @MACWS_CONTROL_APP_CS2;
     return rootPath.lastPathComponent.length
         ? rootPath.lastPathComponent : @"app";
 }
 
-static NSString *ApplicationSessionKey(NSString *identifier,
-                                       NSString *rootPath) {
-    return [NSString stringWithFormat:@"%@|%@", identifier ?: @"app",
-                                      rootPath ?: @""];
-}
-
 // Track the concrete process that owns one user-visible application session.
-// Process identity is always the resolved executable path plus PID; a Dock
+// Identity includes the exact path, PID, process birth time and UID. A Dock
 // label, p_comm string or a stale LaunchServices record is never accepted as
 // proof that the session is reusable.
 static void TrackApplicationSession(NSString *identifier,
@@ -2431,17 +2384,7 @@ static void TrackApplicationSession(NSString *identifier,
     if (pid <= 1 || !rootPath.length || !gApplicationSessions) return;
     NSString *resolvedIdentifier = identifier.length
         ? identifier : ApplicationSessionIdentifierForPath(rootPath);
-    NSString *key = ApplicationSessionKey(resolvedIdentifier, rootPath);
-    NSNumber *oldPID = gApplicationSessions[key][@"pid"];
-    gApplicationSessions[key] = [@{
-        @"identifier": resolvedIdentifier,
-        @"rootPath": rootPath,
-        @"pid": @(pid),
-    } mutableCopy];
-    if (oldPID.intValue != pid) {
-        HostLog(@"app-session track id=%@ pid=%d executable=%@ previous=%d",
-                resolvedIdentifier, pid, rootPath, oldPID.intValue);
-    }
+    [gApplicationSessions trackIdentifier:resolvedIdentifier executable:rootPath pid:pid];
     if ([resolvedIdentifier isEqualToString:@"steam"] ||
         [resolvedIdentifier isEqualToString:@"stray"] ||
         [rootPath isEqualToString:@(kStrayExecutable)]) {
@@ -2455,16 +2398,9 @@ static void TrackApplicationSession(NSString *identifier,
 static void ApplicationSessionObservedExit(pid_t pid, NSString *identifier,
                                            NSString *witness) {
     if (pid <= 1) return;
-    BOOL removed = NO;
-    NSString *resolvedIdentifier = identifier.length ? identifier : @"app";
-    for (NSString *key in [gApplicationSessions.allKeys copy]) {
-        NSDictionary *session = gApplicationSessions[key];
-        if ([session[@"pid"] intValue] != pid) continue;
-        if (!identifier.length)
-            resolvedIdentifier = session[@"identifier"] ?: @"app";
-        [gApplicationSessions removeObjectForKey:key];
-        removed = YES;
-    }
+    NSString *retired = [gApplicationSessions removePID:pid];
+    BOOL removed = retired != nil;
+    NSString *resolvedIdentifier = identifier.length ? identifier : (retired ?: @"app");
     os_unfair_lock_lock(&gStateLock);
     if (gActiveAppPID == pid) {
         gActiveAppPID = 0;
@@ -2490,19 +2426,24 @@ static BOOL ApplicationSessionPIDMatchesPath(pid_t pid, NSString *rootPath,
     return [actualPath isEqualToString:rootPath];
 }
 
+static BOOL CheckOverlayIdentity(MacWSProcessGeneration overlay) {
+    return [RootExecutablePathForPID(overlay.pid) isEqualToString:@(kSteamOverlayExecutable)] &&
+        MacWSSameProcess(overlay, MacWSReadProcessGeneration(overlay.pid));
+}
+
 static void RetireConfirmedSteamOverlayOrphan(void) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     pid_t steamPID = 0;
-    for (NSDictionary *session in gApplicationSessions.allValues) {
-        NSString *identifier = session[@"identifier"] ?: @"";
-        NSString *rootPath = session[@"rootPath"] ?: @"";
+    for (MacWSApplicationSession *session in gApplicationSessions.snapshot) {
+        NSString *identifier = session.identifier ?: @"";
+        NSString *rootPath = session.rootPath ?: @"";
         if ([identifier isEqualToString:@"steam"]) {
-            steamPID = (pid_t)[session[@"pid"] intValue];
+            steamPID = session.pid;
             break;
         }
         if ([identifier isEqualToString:@"stray"] ||
             [rootPath isEqualToString:@(kStrayExecutable)])
-            gKnownStrayPID = (pid_t)[session[@"pid"] intValue];
+            gKnownStrayPID = session.pid;
     }
 
     if (gKnownSteamOverlayPID > 1 &&
@@ -2521,10 +2462,9 @@ static void RetireConfirmedSteamOverlayOrphan(void) {
         transitionNeedsDiscovery ||
         (steamPID > 1 && now >= gNextSteamProcessDiscovery);
     if (discoveryDue) {
-        // These are the only full process-table walks in this lifecycle.  One
-        // runs when hostd starts, one every five seconds while Steam is live,
-        // and one when its tracked owner disappears so a still-live Stray is
-        // not mistaken for an orphaned overlay owner.
+        // Periodically refresh while Steam is active and once when its
+        // last tracked owner disappears. A surviving Stray still owns the
+        // overlay after Steam quits.
         gKnownSteamOverlayPID =
             FindRunningRootExecutable(@(kSteamOverlayExecutable));
         gKnownStrayPID = FindRunningRootExecutable(@(kStrayExecutable));
@@ -2537,12 +2477,14 @@ static void RetireConfirmedSteamOverlayOrphan(void) {
     pid_t overlayPID = gKnownSteamOverlayPID;
     pid_t strayPID = gKnownStrayPID;
     if (overlayPID <= 1 || steamPID > 1 || strayPID > 1) {
-        gObservedOrphanOverlayPID = 0;
+        gObservedOrphanOverlay = (MacWSProcessGeneration){0};
         gObservedOrphanOverlaySince = 0;
         return;
     }
-    if (gObservedOrphanOverlayPID != overlayPID) {
-        gObservedOrphanOverlayPID = overlayPID;
+    MacWSProcessGeneration overlay = MacWSReadProcessGeneration(overlayPID);
+    if (!overlay.pid) return;
+    if (!MacWSSameProcess(gObservedOrphanOverlay, overlay)) {
+        gObservedOrphanOverlay = overlay;
         gObservedOrphanOverlaySince = now;
         HostLog(@"app-session orphan-observed id=steam-overlay pid=%d "
                 "owners=absent grace=2s", overlayPID);
@@ -2555,6 +2497,19 @@ static void RetireConfirmedSteamOverlayOrphan(void) {
     // CPU and ignored SIGTERM.  Only the exact installed overlay executable
     // reaches this path, and both of its legitimate owners must remain absent
     // for a complete grace interval before the bounded TERM/KILL transaction.
+    // Discover late owners at the end of the grace period. This includes
+    // Steam launches from inside the desktop that predate session recovery.
+    pid_t lateSteam = FindRunningSteamExecutable();
+    if (lateSteam > 1) {
+        TrackApplicationSession(@"steam", RootExecutablePathForPID(lateSteam), lateSteam);
+        gObservedOrphanOverlay = (MacWSProcessGeneration){0};
+        return;
+    }
+    gKnownStrayPID = FindRunningRootExecutable(@(kStrayExecutable));
+    if (gKnownStrayPID > 1 || !CheckOverlayIdentity(overlay)) {
+        gObservedOrphanOverlay = (MacWSProcessGeneration){0};
+        return;
+    }
     HostLog(@"app-session orphan-retire id=steam-overlay pid=%d signal=TERM",
             overlayPID);
     if (kill(overlayPID, SIGTERM) != 0 && errno != ESRCH) return;
@@ -2565,14 +2520,33 @@ static void RetireConfirmedSteamOverlayOrphan(void) {
         usleep(50000);
     }
     errno = 0;
-    if (kill(overlayPID, 0) == 0 || errno != ESRCH) {
+    if (kill(overlayPID, 0) == 0 && FindRunningSteamExecutable() <= 1 &&
+        FindRunningRootExecutable(@(kStrayExecutable)) <= 1 && CheckOverlayIdentity(overlay)) {
         HostLog(@"app-session orphan-retire id=steam-overlay pid=%d "
                 "signal=KILL reason=term-timeout", overlayPID);
         (void)kill(overlayPID, SIGKILL);
     }
     gKnownSteamOverlayPID = 0;
-    gObservedOrphanOverlayPID = 0;
+    gObservedOrphanOverlay = (MacWSProcessGeneration){0};
     gObservedOrphanOverlaySince = 0;
+}
+
+static BOOL CanSeedApplicationSession(NSString *path, uid_t uid) {
+    if (![path containsString:@".app/Contents/MacOS/"]) {
+        char bundle[NAME_MAX + 1];
+        if (uid != 501 || !MacWSUserAppExecutable(path.UTF8String, bundle)) return NO;
+        // Compare only the extension without case for the same exclusions.
+        // Recovery still checks and records the original executable path.
+        path = [NSString stringWithFormat:@"/%@.app/", [@(bundle) stringByDeletingPathExtension]];
+    }
+    return ![path containsString:@"/Dock.app/"] &&
+           ![path containsString:@"/SystemUIServer.app/"] &&
+           ![path containsString:@"/ControlCenter.app/"] &&
+           ![path containsString:@"/NotificationCenter.app/"] &&
+           ![path containsString:@"/loginwindow.app/"] &&
+           ![path containsString:@"/CoreLocationAgent.app/"] &&
+           ![path containsString:@"/UIKitSystem.app/"] &&
+           ![path containsString:@"/Frameworks/"];
 }
 
 static void SeedApplicationSessions(void) {
@@ -2588,19 +2562,24 @@ static void SeedApplicationSessions(void) {
         char extra = 0;
         if (sscanf(entry.UTF8String, "macws_window_metrics.%d.bin%c",
                    &pid, &extra) != 1 || pid <= 1) continue;
+        MacWSProcessGeneration generation = MacWSReadProcessGeneration(pid);
+        if (!generation.pid || !ReadWindowMetricsGeneration(pid)) continue;
         NSString *rootPath = RootExecutablePathForPID((pid_t)pid);
-        if (![rootPath containsString:@".app/Contents/MacOS/"]) continue;
-        if ([rootPath containsString:@"/Dock.app/"] ||
-            [rootPath containsString:@"/SystemUIServer.app/"] ||
-            [rootPath containsString:@"/ControlCenter.app/"] ||
-            [rootPath containsString:@"/NotificationCenter.app/"] ||
-            [rootPath containsString:@"/loginwindow.app/"] ||
-            [rootPath containsString:@"/CoreLocationAgent.app/"] ||
-            [rootPath containsString:@"/UIKitSystem.app/"] ||
-            [rootPath containsString:@"/Frameworks/"]) continue;
-        TrackApplicationSession(
-            ApplicationSessionIdentifierForPath(rootPath), rootPath,
-            (pid_t)pid);
+        if (!CanSeedApplicationSession(rootPath, generation.uid)) continue;
+        // A live AppInput socket and the window catalog must agree before
+        // a recovered generic session can participate in workspace stop.
+        NSString *identifier = ApplicationSessionIdentifierForPath(rootPath);
+        if (!ShortcutForGuestExecutable(rootPath) && MacWSIsLibraryExecutable(rootPath) &&
+            ![rootPath isEqualToString:@(kGeekbenchExecutable)]) {
+            NSString *socket = [metricsDirectory stringByAppendingFormat:
+                @"/macws_app_input.%d.sock", pid];
+            struct stat st;
+            if (lstat(socket.fileSystemRepresentation, &st) ||
+                !S_ISSOCK(st.st_mode) || !MacWSPublishedByProcess(generation, &st)) continue;
+            identifier = @"custom-path";
+        }
+        if (MacWSSameProcess(generation, MacWSReadProcessGeneration(pid)))
+            TrackApplicationSession(identifier, rootPath, (pid_t)pid);
     }
     pid_t vscodePID = FindRunningRootExecutable(@(kVSCodeExecutable));
     if (vscodePID > 1)
@@ -2622,12 +2601,11 @@ static void StartApplicationSessionSupervisor(void) {
         dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC,
         100 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(gApplicationSupervisorTimer, ^{
-        for (NSString *key in [gApplicationSessions.allKeys copy]) {
-            NSDictionary *session = gApplicationSessions[key];
-            pid_t pid = (pid_t)[session[@"pid"] intValue];
-            NSString *identifier = session[@"identifier"] ?: @"app";
-            NSString *rootPath = session[@"rootPath"] ?: @"";
-            if (ApplicationSessionPIDMatchesPath(
+        for (MacWSApplicationSession *session in gApplicationSessions.snapshot) {
+            pid_t pid = session.pid;
+            NSString *identifier = session.identifier ?: @"app";
+            NSString *rootPath = session.rootPath ?: @"";
+            if (session.matchesLiveProcess && ApplicationSessionPIDMatchesPath(
                     pid, rootPath, identifier)) continue;
             ApplicationSessionObservedExit(
                 pid, identifier, @"supervisor:path-or-process-absent");
@@ -2642,57 +2620,21 @@ static void StartApplicationSessionSupervisor(void) {
 // An AppKit application can outlive its last NSWindow.  That is the normal
 // result after an iPad Scene asks AppInputBridge to performClose:, but such a
 // process cannot satisfy a later launch request by merely being "reused".
-// Gracefully retire only the exact executable whose metrics sidecar remained
-// empty for the complete WaitForWindowMetrics grace period.  This keeps the
-// single-instance invariant without treating process uptime as a window.
+// Call only after failure to obtain a window. Failure of a service used
+// by an existing window is not a reason to retire that window's owner.
 static BOOL TerminateWindowlessRootExecutable(pid_t pid, NSString *rootPath,
                                               NSString **message) {
-    if (pid <= 1 || !rootPath.length) return NO;
-    HostLog(@"launch-app windowless-retire pid=%d executable=%@ signal=TERM",
-            pid, rootPath);
-    if (kill(pid, SIGTERM) != 0 && errno != ESRCH) {
-        *message = [NSString stringWithFormat:
-            @"无窗口实例无法正常退出（PID %d，errno=%d）", pid, errno];
-        return NO;
+    if (PreservePresentedApplication(pid, message)) return NO;
+    MacWSJobMatches job = nil;
+    if ([rootPath isEqualToString:@(kSteamOuterExecutable)] ||
+        [rootPath isEqualToString:@(kSteamLiveExecutable)]) {
+        pid_t ui = FindSteamUIProcess(pid, NO);
+        if (ui > 1 && PreservePresentedApplication(ui, message)) return NO;
+        job = ^BOOL(pid_t owner, NSString *actual) {
+            return SteamPIDMatchesProductionJob(owner, actual);
+        };
     }
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.4];
-    while (deadline.timeIntervalSinceNow > 0) {
-        errno = 0;
-        if (kill(pid, 0) != 0 && errno == ESRCH) {
-            HostLog(@"launch-app windowless-retired pid=%d executable=%@",
-                    pid, rootPath);
-            return YES;
-        }
-        usleep(50000);
-    }
-    // Runtime-confirmed with Terminal on 2026-07-31 and again on 2026-08-06:
-    // after its last NSWindow performed the ordinary close action, SIGTERM
-    // leaves the zero-window process alive; waiting three seconds changed no
-    // state and directly inflated the next launch. The app has already failed
-    // its real metrics + AppKit reopen transaction before this helper runs, so
-    // retain a bounded 400-ms cooperative grace and then retire that exact
-    // executable. This remains a final lifecycle step, not a process-uptime
-    // substitute for window health.
-    HostLog(@"launch-app windowless-retire pid=%d executable=%@ signal=KILL "
-            "reason=term-timeout", pid, rootPath);
-    if (kill(pid, SIGKILL) != 0 && errno != ESRCH) {
-        *message = [NSString stringWithFormat:
-            @"无窗口实例无法清理（PID %d，errno=%d）", pid, errno];
-        return NO;
-    }
-    deadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
-    while (deadline.timeIntervalSinceNow > 0) {
-        errno = 0;
-        if (kill(pid, 0) != 0 && errno == ESRCH) {
-            HostLog(@"launch-app windowless-retired pid=%d executable=%@ "
-                    "after=KILL", pid, rootPath);
-            return YES;
-        }
-        usleep(50000);
-    }
-    *message = [NSString stringWithFormat:
-        @"无窗口实例清理超时（PID %d），未创建重复进程", pid];
-    return NO;
+    return MacWSRetireApplication(pid, rootPath, MacWSRetireWindowless, job, message);
 }
 
 // A LaunchServices session can discard its mounted Settings extension records
@@ -2706,38 +2648,8 @@ static BOOL TerminateWindowlessRootExecutable(pid_t pid, NSString *rootPath,
 static BOOL RetireRootExecutableForCatalogRefresh(pid_t pid,
                                                   NSString *rootPath,
                                                   NSString **message) {
-    if (pid <= 1 || !rootPath.length) return YES;
-    HostLog(@"launch-app catalog-refresh-retire pid=%d executable=%@ "
-            "signal=TERM", pid, rootPath);
-    if (kill(pid, SIGTERM) != 0 && errno != ESRCH) {
-        *message = [NSString stringWithFormat:
-            @"设置目录已修复，但旧进程无法退出（PID %d，errno=%d）",
-            pid, errno];
-        return NO;
-    }
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.4];
-    while (deadline.timeIntervalSinceNow > 0) {
-        errno = 0;
-        if (kill(pid, 0) != 0 && errno == ESRCH) return YES;
-        usleep(50000);
-    }
-    HostLog(@"launch-app catalog-refresh-retire pid=%d executable=%@ "
-            "signal=KILL reason=term-timeout", pid, rootPath);
-    if (kill(pid, SIGKILL) != 0 && errno != ESRCH) {
-        *message = [NSString stringWithFormat:
-            @"设置目录已修复，但旧进程无法清理（PID %d，errno=%d）",
-            pid, errno];
-        return NO;
-    }
-    deadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
-    while (deadline.timeIntervalSinceNow > 0) {
-        errno = 0;
-        if (kill(pid, 0) != 0 && errno == ESRCH) return YES;
-        usleep(50000);
-    }
-    *message = [NSString stringWithFormat:
-        @"设置目录已修复，但旧进程清理超时（PID %d）", pid];
-    return NO;
+    return pid <= 1 || MacWSRetireApplication(pid, rootPath,
+        MacWSRetireCatalogRefresh, nil, message);
 }
 
 // Validate the records actually visible to the current LaunchServices
@@ -2747,14 +2659,17 @@ static BOOL RetireRootExecutableForCatalogRefresh(pid_t pid,
 // LSApplicationExtensionRecord with identifier=<nil>, platform=0 and url=nil.
 // Re-register through stock LaunchServices only when the exact verifier fails;
 // do not manufacture a pane or treat process uptime as content readiness.
-static BOOL EnsureSystemSettingsCatalog(BOOL *repairedOut,
-                                        NSString **message) {
-    if (repairedOut) *repairedOut = NO;
+static int VerifySystemSettingsCatalog(void) {
     const char *verify[] = {
         kChrootExec, "0", "0", kRootFS, kWorkspaceCtl,
         "verify-launchservices-catalog", NULL,
     };
-    int verifyResult = RunCommand(verify, YES);
+    return RunCommand(verify, YES);
+}
+
+static BOOL EnsureSystemSettingsCatalog(int verifyResult, BOOL *repairedOut,
+                                        NSString **message) {
+    if (repairedOut) *repairedOut = NO;
     if (verifyResult == 0) {
         HostLog(@"system-settings catalog result=verified action=reuse");
         return YES;
@@ -2779,7 +2694,7 @@ static BOOL EnsureSystemSettingsCatalog(BOOL *repairedOut,
         repairCatalog, environment, YES);
     FreeCopiedEnvironment(environment);
     int repairedVerifyResult = repairResult == 0
-        ? RunCommand(verify, YES) : 126;
+        ? VerifySystemSettingsCatalog() : 126;
     HostLog(@"system-settings catalog result=%s initial_verify=%d "
             "repair=%d final_verify=%d",
             repairedVerifyResult == 0 ? "repaired" : "failed",
@@ -2862,24 +2777,17 @@ static BOOL EnsureRunningBoardSettingsBridge(NSString **message) {
 }
 
 // The desktop needs the shared ViewBridge/ExtensionKit service contracts, but
-// it does not execute any of System Settings' 48 pane binaries.  Reconcile
+// it does not execute Settings pane binaries.  Reconcile
 // those per-pane carriers at the actual application boundary so a libmachook
 // deployment cannot hold WindowServer startup behind minutes of unrelated
 // signing and trustcache work.  This remains fail-closed: System Settings is
 // launched only after the unchanged complete verifier succeeds.
-static BOOL EnsureSystemSettingsExtensionRuntime(NSString **message) {
-    SetState(YES, @"正在验证系统设置扩展运行时…", @"");
-    (void)unlink(kSettingsExtensionsRuntimeLog);
-    const char *verify[] = {
-        kBash, kSettingsExtensionsRuntime, "--verify", NULL,
-    };
-    int initialVerify = RunCommandToLog(
-        verify, YES, kSettingsExtensionsRuntimeLog);
-    if (initialVerify == 0) {
-        HostLog(@"system-settings runtime result=verified action=reuse");
-        return YES;
-    }
+static int VerifySettingsRuntime(void) {
+    const char *verify[] = {kBash, kSettingsExtensionsRuntime, "--verify", NULL};
+    return RunCommandToLog(verify, YES, kSettingsExtensionsRuntimeLog);
+}
 
+static BOOL RepairSettingsRuntime(int initialVerify, NSString **message) {
     SetState(YES, @"正在增量更新系统设置依赖…", @"");
     const char *repairDependencies[] = {
         kBash, kSettingsExtensionsRuntime, "--repair-dependencies", NULL,
@@ -2887,7 +2795,7 @@ static BOOL EnsureSystemSettingsExtensionRuntime(NSString **message) {
     int dependencyRepair = RunCommandToLog(
         repairDependencies, YES, kSettingsExtensionsRuntimeLog);
     int dependencyVerify = dependencyRepair == 0
-        ? RunCommandToLog(verify, YES, kSettingsExtensionsRuntimeLog) : 126;
+        ? VerifySettingsRuntime() : 126;
     if (dependencyVerify == 0) {
         HostLog(@"system-settings runtime result=verified "
                 "action=dependency-reconcile initial_verify=%d repair=%d",
@@ -2902,7 +2810,7 @@ static BOOL EnsureSystemSettingsExtensionRuntime(NSString **message) {
     int prepareResult = RunCommandToLog(
         prepare, YES, kSettingsExtensionsRuntimeLog);
     int finalVerify = prepareResult == 0
-        ? RunCommandToLog(verify, YES, kSettingsExtensionsRuntimeLog) : 126;
+        ? VerifySettingsRuntime() : 126;
     HostLog(@"system-settings runtime result=%s initial_verify=%d "
             "dependency_repair=%d dependency_verify=%d prepare=%d "
             "final_verify=%d",
@@ -2918,15 +2826,21 @@ static BOOL EnsureSystemSettingsExtensionRuntime(NSString **message) {
     return YES;
 }
 
-static pid_t WaitForRunningRootExecutable(NSString *rootPath,
-                                          NSTimeInterval timeout) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
-    do {
-        pid_t pid = FindRunningRootExecutable(rootPath);
-        if (pid > 1) return pid;
-        usleep(100000);
-    } while (deadline.timeIntervalSinceNow > 0);
-    return 0;
+static BOOL PrepareSettingsExtensions(BOOL *repaired, NSString **message) {
+    SetState(YES, @"正在验证系统设置扩展运行时…", @"");
+    (void)unlink(kSettingsExtensionsRuntimeLog);
+    MacWSLaunchChecks checks = MacWSCheckLaunchPrerequisites(
+        ^{ return VerifySettingsRuntime(); }, ^{ return VerifySystemSettingsCatalog(); });
+    if (checks.runtime) {
+        if (!RepairSettingsRuntime(checks.runtime, message)) return NO;
+    } else {
+        HostLog(@"system-settings runtime result=verified action=reuse");
+    }
+    // An early catalog miss can be transient. Repeat after the runtime
+    // check has settled before considering any change to LaunchServices.
+    int catalog = (checks.runtime || checks.catalog)
+        ? VerifySystemSettingsCatalog() : checks.catalog;
+    return EnsureSystemSettingsCatalog(catalog, repaired, message);
 }
 
 static BOOL MapsHostCarrierMarkerMatches(pid_t pid) {
@@ -3320,7 +3234,7 @@ static BOOL EnsureVSCodeAudioBridge(NSString **message) {
     return YES;
 }
 
-static BOOL LaunchVSCode(NSString **message) {
+static BOOL LaunchVSCode(BOOL documentOpenPending, NSString **message) {
     if (access(kVSCodePlist, R_OK) != 0 ||
         access("/var/mnt/rootfs/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
                X_OK) != 0) {
@@ -3383,7 +3297,6 @@ static BOOL LaunchVSCode(NSString **message) {
     }
     if (!reusedJob) WriteVSCodeHealthMarker(pid, launchLogOffset);
     if (reusedJob) {
-        int reuseExitStatus = -1;
         uint32_t workspaceFlags = MacWSStreamWindowVisible |
                                   MacWSStreamWindowResizable;
         pid_t markerPID = 0;
@@ -3394,10 +3307,29 @@ static BOOL LaunchVSCode(NSString **message) {
             VSCodeLogContainsUnresponsiveAfter(markerOffset);
         BOOL metalCommandFailure = markerMatches &&
             VSCodeLogContainsCommandBufferFailureAfter(markerOffset);
+        // A document can be the event that creates the first editor window.
+        // A missing resizable window alone must not retire a live document
+        // handler. Keep the renderer-failure recovery and the full cold
+        // window/content checks for a new Electron process.
+        if (documentOpenPending && !electronUnresponsive && !metalCommandFailure &&
+            [RootExecutablePathForPID(pid) isEqualToString:@(kVSCodeExecutable)] &&
+            WaitForAppInputEndpoint(pid, 0.5)) {
+            if (!markerMatches)
+                WriteVSCodeHealthMarker(pid, FileSizeAtPath(kVSCodeLog));
+            os_unfair_lock_lock(&gStateLock);
+            gActiveAppPID = pid;
+            gActiveAppID = @"vscode";
+            os_unfair_lock_unlock(&gStateLock);
+            TrackApplicationSession(@"vscode", @(kVSCodeExecutable), pid);
+            HostLog(@"launch-document reuse id=vscode pid=%d endpoint=ready", pid);
+            return YES;
+        }
         BOOL workspaceReady = WaitForWindowMetricsFlags(
-            pid, 3.0, workspaceFlags, &reuseExitStatus);
+            pid, 3.0, workspaceFlags, NULL);
         if (!markerMatches)
             WriteVSCodeHealthMarker(pid, FileSizeAtPath(kVSCodeLog));
+        if (!workspaceReady && !electronUnresponsive && !metalCommandFailure &&
+            PreservePresentedApplication(pid, message)) return NO;
         if (!workspaceReady || electronUnresponsive || metalCommandFailure) {
             // Runtime-confirmed on 2026-07-31: Electron logged
             // `CodeWindow: detected unresponsive`; its metrics sidecar then
@@ -3432,10 +3364,8 @@ static BOOL LaunchVSCode(NSString **message) {
     gActiveAppID = @"vscode";
     os_unfair_lock_unlock(&gStateLock);
     TrackApplicationSession(@"vscode", @(kVSCodeExecutable), pid);
-    int exitStatus = -1;
     if (!WaitForWindowMetricsFlags(pid, 30.0,
-            MacWSStreamWindowVisible | MacWSStreamWindowResizable,
-            &exitStatus)) {
+            MacWSStreamWindowVisible | MacWSStreamWindowResizable, NULL)) {
         *message = @"VS Code 正在运行，但 30 秒内没有发布可调尺寸的工作区窗口";
         return NO;
     }
@@ -3591,7 +3521,7 @@ static BOOL OpenWebURLRequest(xpc_object_t request, pid_t *targetPIDOut,
                               NSString **message) {
     NSString *url = ValidatedWebURL(request, message);
     if (!url) return NO;
-    if (!LaunchVSCode(message)) return NO;
+    if (!LaunchVSCode(NO, message)) return NO;
     os_unfair_lock_lock(&gStateLock);
     pid_t targetPID = gActiveAppPID;
     os_unfair_lock_unlock(&gStateLock);
@@ -3655,7 +3585,7 @@ static pid_t FindRunningSteamExecutable(void) {
     return 0;
 }
 
-static BOOL LaunchSteam(NSString **message) {
+static BOOL LaunchSteam(BOOL requireWindow, NSString **message) {
     NSString *outerHostPath = [@(kRootFS)
         stringByAppendingString:@(kSteamOuterExecutable)];
     NSString *liveHostPath = [@(kRootFS)
@@ -3673,6 +3603,7 @@ static BOOL LaunchSteam(NSString **message) {
     }
 
     pid_t steamPID = FindRunningSteamExecutable();
+    if (steamPID > 1 && !requireWindow) return YES;
     if (steamPID > 1) {
         NSString *steamPath = RootExecutablePathForPID(steamPID);
         if (![steamPath isEqualToString:@(kSteamOuterExecutable)] &&
@@ -3728,16 +3659,23 @@ static BOOL LaunchSteam(NSString **message) {
             @"Steam 生产任务启动失败（退出码 %d）", launchResult];
         return NO;
     }
-    NSTimeInterval deadline = NSDate.date.timeIntervalSince1970 + 20.0;
+    // A CS2 launch needs the Steam process for IPC, independent of the
+    // Steam Helper's window. A cold Steam job on iPad14,5 published its
+    // executable after the interactive launch's 20-second deadline.
+    NSTimeInterval deadline = NSDate.date.timeIntervalSince1970 +
+        (requireWindow ? 20.0 : 75.0);
     do {
         steamPID = FindRunningSteamExecutable();
         if (steamPID > 1) break;
         usleep(100000);
     } while (NSDate.date.timeIntervalSince1970 < deadline);
     if (steamPID <= 1) {
-        *message = @"Steam 生产任务已提交，但 20 秒内没有取得 steam_osx 进程";
+        *message = requireWindow
+            ? @"Steam 生产任务已提交，但 20 秒内没有取得 steam_osx 进程"
+            : @"Steam 正在启动。请在 Steam 就绪后重新打开 Counter-Strike 2";
         return NO;
     }
+    if (!requireWindow) return YES;
     os_unfair_lock_lock(&gStateLock);
     gActiveAppPID = steamPID;
     gActiveAppID = @"steam";
@@ -3757,6 +3695,253 @@ static BOOL LaunchSteam(NSString **message) {
     HostLog(@"launch-app steam-window result=ready main=%d owner=%d "
             "path=DisplayStream", steamPID, windowOwner);
     *message = @"Steam 已通过生产运行任务打开并发布窗口";
+    return YES;
+}
+
+static BOOL PrepareCS2TrustBundle(void) {
+    const char *path = MACWS_CS2_ROOTFS MACWS_CS2_CA_BUNDLE;
+    const char *directory = MACWS_CS2_ROOTFS "/private/etc/ssl/certs";
+    const char *venturaBundle = MACWS_CS2_ROOTFS "/private/etc/ssl/cert.pem";
+    struct stat info = {0};
+    if (lstat(directory, &info) != 0 || !S_ISDIR(info.st_mode) ||
+        info.st_uid != 0 || (info.st_mode & 022) != 0) return NO;
+    if (lstat(path, &info) != 0) {
+        if (errno != ENOENT ||
+            lstat(venturaBundle, &info) != 0 || !S_ISREG(info.st_mode) ||
+            info.st_uid != 0 || (info.st_mode & 022) != 0 || info.st_size == 0)
+            return NO;
+        // Linux libvideo checks this conventional Debian CA path. Reuse
+        // Ventura's roots and let OpenSSL perform its normal verification.
+        if (symlink("../cert.pem", path) != 0 && errno != EEXIST) return NO;
+    }
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_uid == 0 && (info.st_mode & 022) == 0 && info.st_size > 0 &&
+        access(path, R_OK) == 0;
+}
+
+static BOOL WaitForCS2SteamIPC(NSString **message) {
+    const char *pipePath = MACWS_CS2_ROOTFS "/private/tmp/steam.pipe";
+    NSTimeInterval deadline = NSDate.date.timeIntervalSince1970 + 75.0;
+    do {
+        struct stat status = {0};
+        if (lstat(pipePath, &status) == 0 && S_ISFIFO(status.st_mode) &&
+            status.st_uid == 501) {
+            // An existing FIFO can outlive its reader. A nonblocking writer
+            // open tests for a reader without sending any Steam IPC bytes.
+            int fd = open(pipePath, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0) {
+                close(fd);
+                HostLog(@"cs2-steam-ipc reader=ready");
+                return YES;
+            }
+        }
+        usleep(250000);
+    } while (NSDate.date.timeIntervalSince1970 < deadline);
+    HostLog(@"cs2-steam-ipc reader=timeout");
+    *message = @"Steam 的本地连接尚未就绪。请确认 Steam 已打开并登录，再启动 Counter-Strike 2";
+    return NO;
+}
+
+static const char *const kCS2OfflineLabel =
+    "UIKitApplication:com.macwsguide.cs2-offline";
+static const char *const kCS2OnlineLabel =
+    "UIKitApplication:com.macwsguide.cs2-online";
+static const char *const kCS2OfflinePlist =
+    "/var/jb/usr/macOS/gui-launchd/com.macwsguide.cs2-offline.runtime.plist";
+static const char *const kCS2OnlinePlist =
+    "/var/jb/usr/macOS/gui-launchd/com.macwsguide.cs2-online.runtime.plist";
+
+static BOOL StartCS2InteractiveJob(const char *label, const char *plistPath,
+                                   const char *const *arguments,
+                                   const char *const *environment,
+                                   const char *logPath, pid_t *pidOut,
+                                   NSString **message) {
+    NSMutableArray<NSString *> *jobArguments = [NSMutableArray array];
+    for (const char *const *argument = arguments; *argument; argument++)
+        [jobArguments addObject:@(*argument)];
+    NSMutableDictionary<NSString *, NSString *> *jobEnvironment =
+        [NSMutableDictionary dictionary];
+    for (const char *const *entry = environment; *entry; entry++) {
+        const char *equals = strchr(*entry, '=');
+        if (!equals) continue;
+        NSString *key = [[NSString alloc] initWithBytes:*entry
+            length:(size_t)(equals - *entry) encoding:NSUTF8StringEncoding];
+        jobEnvironment[key] = @(equals + 1);
+    }
+    // The Control Center child otherwise inherits the hostd service coalition.
+    // XNU's per-cluster counters on iPad14,5 recorded zero performance-core
+    // instructions for that child. The separate Interactive job was observed
+    // running on both CPU clusters under the system scheduler.
+    NSDictionary *job = @{
+        @"Label": @(label),
+        @"ProgramArguments": jobArguments,
+        @"EnvironmentVariables": jobEnvironment,
+        @"RunAtLoad": @YES,
+        @"KeepAlive": @NO,
+        @"ProcessType": @"Interactive",
+        @"StandardOutPath": @(logPath),
+        @"StandardErrorPath": @(logPath),
+    };
+    const char *remove[] = {kLaunchctl, "remove", label, NULL};
+    const char *load[] = {kLaunchctl, "load", plistPath, NULL};
+    struct stat directory = {0};
+    if (lstat("/var/jb/usr/macOS/gui-launchd", &directory) != 0 ||
+        !S_ISDIR(directory.st_mode) || directory.st_uid != 0 ||
+        (directory.st_mode & 022) != 0) {
+        *message = @"Counter-Strike 2 启动任务目录权限无效";
+        return NO;
+    }
+    BOOL loaded = NO;
+    if (InspectJob(label, NULL, &loaded) ||
+        (loaded && RunCommand(remove, YES) != 0)) {
+        *message = @"Counter-Strike 2 的上一次启动任务仍在运行";
+        return NO;
+    }
+    NSError *error = nil;
+    if (unlink(plistPath) != 0 && errno != ENOENT) {
+        *message = @"无法清理 Counter-Strike 2 的旧启动任务配置";
+        return NO;
+    }
+    if (![job writeToURL:[NSURL fileURLWithPath:@(plistPath)] error:&error]) {
+        HostLog(@"cs2-interactive-job write-failed label=%s error=%@", label,
+                error);
+        *message = @"无法创建 Counter-Strike 2 的独立启动任务";
+        return NO;
+    }
+    int jobPID = 0;
+    BOOL live = RunCommand(load, YES) == 0 && WaitForJobPID(label, 8.0, &jobPID);
+    (void)unlink(plistPath);
+    if (!live ||
+        (![RootExecutablePathForPID(jobPID) isEqualToString:@MACWS_CS2_EXECUTABLE] &&
+         WaitForRunningRootExecutable(@MACWS_CS2_EXECUTABLE, 2.0) != jobPID)) {
+        (void)RunCommand(remove, YES);
+        *message = @"Counter-Strike 2 启动任务未进入游戏进程，请查看启动日志";
+        return NO;
+    }
+    *pidOut = jobPID;
+    return YES;
+}
+
+static BOOL LaunchCS2(BOOL online, NSString **message) {
+    if (!CS2RuntimeAvailable()) {
+        *message = @"此设备尚未安装适用的 Counter-Strike 2 运行时";
+        return NO;
+    }
+    if (!JobHasPID(kWindowServerLabel, NULL) || !JobHasPID(kDisplayLabel, NULL)) {
+        *message = @"请先启动 macOS 工作区";
+        return NO;
+    }
+
+    const char *jobLabel = online ? kCS2OnlineLabel : kCS2OfflineLabel;
+    const char *otherJob = online ? kCS2OfflineLabel : kCS2OnlineLabel;
+    pid_t pid = FindRunningRootExecutable(@MACWS_CS2_EXECUTABLE);
+    BOOL spawned = pid <= 1;
+    int jobPID = 0;
+    if ((!spawned && (!JobHasPID(jobLabel, &jobPID) || jobPID != pid)) ||
+        JobHasPID(otherJob, NULL)) {
+        *message = @"请退出当前 Counter-Strike 2 进程，再选择启动模式";
+        return NO;
+    }
+    if (spawned) {
+        if (!PrepareCS2TrustBundle() && online) {
+            *message = @"无法读取 Counter-Strike 2 所需的 TLS 根证书";
+            return NO;
+        }
+        // Restore the provisioned CodeDirectories after a reboot. The
+        // platform still verifies each executable and dylib on load.
+        struct stat audioSDL = {0};
+        BOOL hasMacPadAudio = lstat(MACWS_CS2_ROOTFS MACWS_CS2_SDL_WITH_AUDIO,
+                                   &audioSDL) == 0 &&
+            S_ISREG(audioSDL.st_mode) && audioSDL.st_uid == 0 &&
+            (audioSDL.st_mode & 022) == 0 && audioSDL.st_size > 0;
+        if (hasMacPadAudio && !JobHasPID(kAudioOutputLabel, NULL)) {
+            const char *startAudio[] = { kLaunchctl, "start", kAudioOutputLabel, NULL };
+            (void)RunCommand(startAudio, YES);
+            if (!WaitForJobPID(kAudioOutputLabel, 3.0, NULL)) {
+                *message = @"Counter-Strike 2 所需的 macPad 音频服务未运行";
+                return NO;
+            }
+        }
+        const char *trust[] = {
+            "/var/jb/usr/bin/timeout", "-k", "2", "15",
+            "/var/jb/usr/bin/python3", "/var/jb/usr/macOS/bin/macws_boot_trust.py",
+            MACWS_CS2_ROOTFS MACWS_CS2_EXECUTABLE,
+            MACWS_CS2_ROOTFS MACWS_CS2_HOOK, MACWS_CS2_ROOTFS MACWS_CS2_DRIVER,
+            MACWS_CS2_ROOTFS MACWS_CS2_LOADER,
+            hasMacPadAudio ? MACWS_CS2_ROOTFS MACWS_CS2_SDL_WITH_AUDIO
+                           : MACWS_CS2_ROOTFS MACWS_CS2_SDL,
+            NULL,
+        };
+        const char *logPath = MACWS_CS2_ROOTFS MACWS_CS2_RUNTIME "/launch.log";
+        if (unlink(logPath) != 0 && errno != ENOENT) {
+            *message = @"无法准备 Counter-Strike 2 启动日志";
+            return NO;
+        }
+        if (RunCommandToLog(trust, YES, logPath) != 0) {
+            *message = @"Counter-Strike 2 运行时代码准入失败";
+            return NO;
+        }
+        if (!LaunchSteam(NO, message) || !WaitForCS2SteamIPC(message)) return NO;
+        const char *videoProfile[] = {
+            "/var/jb/usr/bin/timeout", "-k", "2", "5",
+            "/var/jb/usr/bin/sudo", "-n", "-u", "mobile", "--",
+            "/var/jb/usr/bin/python3", "/var/jb/usr/macOS/bin/macws_cs2_video_profile.py",
+            MACWS_CS2_ROOTFS "/Users/root/Library/Application Support/Steam/userdata",
+            NULL,
+        };
+        if (RunCommandToLog(videoProfile, YES, logPath) != 0) {
+            *message = @"无法准备 Counter-Strike 2 图形设置，请查看启动日志";
+            return NO;
+        }
+
+        const char *arguments[] = {
+            kChrootExec, "501", "501", kRootFS, MACWS_CS2_EXECUTABLE, "run",
+            "--game-dir", MACWS_CS2_RUNTIME "/game",
+            "--runtime-dir", MACWS_CS2_RUNTIME "/sniper/files",
+            "--glibc", MACWS_CS2_RUNTIME "/loader/glibc",
+            "--baseline", MACWS_CS2_RUNTIME "/baseline.json",
+            "--overlay-dir", MACWS_CS2_RUNTIME "/overlay",
+            "--shims-dir", MACWS_CS2_RUNTIME "/shims",
+            "--", "-nojoy", "-windowed", "-w", "1280", "-h", "800",
+            "+fps_max", "60", online ? NULL : "-insecure", NULL,
+        };
+        const char *environment[] = {
+            "HOME=/Users/root", "USER=mobile", "TMPDIR=/private/tmp",
+            "CS2METAL_STEAMCLIENT=" MACWS_CS2_STEAM_CLIENT,
+            hasMacPadAudio ? "CS2METAL_SDL3=" MACWS_CS2_SDL_WITH_AUDIO
+                           : "CS2METAL_SDL3=" MACWS_CS2_SDL,
+            "SDL_VULKAN_LIBRARY=" MACWS_CS2_LOADER,
+            "CS2METAL_VULKAN_LOADER=" MACWS_CS2_LOADER,
+            "VK_DRIVER_FILES=" MACWS_CS2_RUNTIME "/vulkan-icd.json",
+            "MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0", "MVK_CONFIG_DEFER_SHADER_WRITE=0",
+            "MACWS_MVK_USE_LEGACY_ARGUMENT_ENCODERS=1", "MACWS_MVK_SCAN_SHADER_MASK=1",
+            "MACWS_MVK_SCAN_VERTEX_MASK=1", "MACWS_MVK_SCAN_VECTOR_MASK=1",
+            "MACWS_CATALYST_DIRECT_DRAWABLE=1", "MACWS_CS2_KCMD_CAPTURE_AB=1",
+            "MACWS_AGX_OPCODE_ZERO_COMPAT=1", "MACWS_SYNTHETIC_MOBILE_USER=1",
+            "MACWS_AGX_NATIVE=1", "MACWS_JIT_MPROTECT_COMPAT=1",
+            "CS2METAL_NO_INTRO=1",
+            hasMacPadAudio ? "SDL_AUDIO_DRIVER=macpad" : "SDL_AUDIO_DRIVER=dummy",
+            NULL,
+        };
+        if (!StartCS2InteractiveJob(jobLabel,
+                online ? kCS2OnlinePlist : kCS2OfflinePlist,
+                arguments, environment, logPath, &pid, message)) return NO;
+        HostLog(@"cs2-launch-profile pid=%d size=1280x800 audio=%s job=%s",
+                pid, hasMacPadAudio ? "macpad" : "dummy (legacy runtime)",
+                jobLabel);
+    }
+
+    // Cold CS2 startup can exceed three minutes. Return its process identity
+    // promptly so Host can await the authoritative window catalog while the
+    // control queue and ordinary application launches remain responsive.
+    TrackApplicationSession(@MACWS_CONTROL_APP_CS2, @MACWS_CS2_EXECUTABLE, pid);
+    os_unfair_lock_lock(&gStateLock);
+    gActiveAppPID = pid;
+    gActiveAppID = @MACWS_CONTROL_APP_CS2;
+    os_unfair_lock_unlock(&gStateLock);
+    HostLog(@"launch-app accepted id=cs2 pid=%d reused=%d online=%d",
+            pid, !spawned, online);
+    *message = @"Counter-Strike 2 正在打开，首次启动可能需要几分钟";
     return YES;
 }
 
@@ -3803,9 +3988,10 @@ static BOOL RootApplicationRequiresNativeMetal(NSString *rootPath) {
     NSString *contents = macOSDirectory.stringByDeletingLastPathComponent;
     if (![macOSDirectory.lastPathComponent isEqualToString:@"MacOS"] ||
         ![contents.lastPathComponent isEqualToString:@"Contents"]) return NO;
-    NSString *plistPath = [[@(kRootFS) stringByAppendingString:contents]
-        stringByAppendingPathComponent:@"Info.plist"];
-    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    int fd = open([@(kRootFS) stringByAppendingString:contents].fileSystemRepresentation,
+                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    NSDictionary *info = fd < 0 ? nil : MacWSReadAppManifest(fd);
+    if (fd >= 0) close(fd);
     // The native device is a GUI-app launch contract, not a Geekbench-only
     // workaround. Word's mso40ui calls MTLCreateSystemDefaultDevice too; the
     // CPU profile returns nil there. Keep this boundary to real app bundles
@@ -3813,12 +3999,78 @@ static BOOL RootApplicationRequiresNativeMetal(NSString *rootPath) {
     return [info isKindOfClass:[NSDictionary class]] && info.count != 0;
 }
 
+// A remembered session is only a lookup hint. Check the current kernel path
+// before reusing it, and keep the existing AppKit endpoint/window checks.
+// This runs on the control queue which owns gApplicationSessions.
+static pid_t TrackedApplicationOwner(NSString *rootPath) {
+    return [gApplicationSessions liveOwnerOfExecutable:rootPath];
+}
+
+static BOOL CheckLaunchIdentity(MacWSProcessGeneration owner, NSString *path,
+                                NSString **message) {
+    if (owner.pid > 1 && (![path hasPrefix:@MACWS_USER_APP_ROOT] || owner.uid == 501) &&
+        [RootExecutablePathForPID(owner.pid) isEqualToString:path] &&
+        MacWSSameProcess(owner, MacWSReadProcessGeneration(owner.pid))) return YES;
+    if (message) *message = @"应用进程身份已变化或无法确认，已取消本次打开操作。";
+    return NO;
+}
+
+static int RunUserWorkspaceTask(const char *operation, NSString *path, NSString *output) {
+    const char *argv[] = {
+        "/var/jb/usr/bin/timeout", "-k", "2", "15", kChrootExec, "501", "501", kRootFS,
+        kWorkspaceCtl, operation, path.fileSystemRepresentation, output.fileSystemRepresentation, NULL
+    };
+    const char *additions[MacWSUserEnvironmentCount];
+    size_t count = MacWSUserEnvironment(kRootFS, additions);
+    char **environment = CopyEnvironmentAdding(additions, count);
+    int result = environment ? RunCommandWithEnvironment(argv, environment, YES) : -1;
+    FreeCopiedEnvironment(environment);
+    return result;
+}
+
+// On the control queue, coalesce work for this exact process generation.
+// A denied executable never publishes handlers. Registration does not block
+// the visible window or document ACK and never sends another open event.
+static void RefreshUserApplicationRecord(NSString *executable, MacWSProcessGeneration owner) {
+    if (![executable hasPrefix:@MACWS_USER_APP_ROOT]) return;
+    MacWSApplicationSession *session = [gApplicationSessions sessionForPID:owner.pid];
+    if (!session || session.catalogScheduled || ![session.rootPath isEqual:executable] ||
+        !MacWSSameProcess(session.generation, owner)) return;
+    session.catalogScheduled = YES;
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("org.macws.user-catalog", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(queue, ^{
+        @autoreleasepool {
+            int result = 75;
+            int library = MacWSLockUserApplication(kRootFS, executable, NULL);
+            if (library >= 0) {
+                if (CheckLaunchIdentity(owner, executable, NULL)) {
+                    NSString *app = executable.stringByDeletingLastPathComponent
+                        .stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+                    result = RunUserWorkspaceTask("register-user-application", app, nil);
+                    if (!result) result = RunUserWorkspaceTask("verify-user-application", app, nil);
+                }
+                close(library);
+            }
+            HostLog(@"user-catalog pid=%d result=%d", owner.pid, result);
+            if (result) dispatch_async(gControlQueue, ^{
+                session.catalogScheduled = NO;
+            });
+        }
+    });
+}
+
 static BOOL LaunchRootExecutable(const char *identifier,
                                  NSString *rootPath,
                                  const char *logPath,
                                  NSTimeInterval timeout,
-                                 BOOL documentOpenPending,
-                                 NSString **message) {
+                                 BOOL documentOpenPending, BOOL userImport,
+                                 NSString **message, BOOL *workspacePanel) {
+    BOOL userLibrary = [rootPath hasPrefix:@MACWS_USER_APP_ROOT];
+    if (!userLibrary) workspacePanel = NULL;
     NSString *hostPath = [@("/var/mnt/rootfs") stringByAppendingString:rootPath];
     // access(X_OK) asks iPadOS whether this foreign-platform Mach-O may be
     // executed directly in the caller's native context.  AMFI correctly
@@ -3830,17 +4082,40 @@ static BOOL LaunchRootExecutable(const char *identifier,
                     rootPath];
         return NO;
     }
-    if (!JobHasPID(kWindowServerLabel, NULL)) {
-        *message = @"请先启动 macOS GUI";
+    // Take one fresh snapshot for both jobs before touching any app. A
+    // windowless existing process must not be retired on a broken desktop.
+    MacWSWorkspaceJobs jobs;
+    if (!MacWSReadWorkspaceJobs(kLaunchctl, &jobs) ||
+        jobs.server <= 1 || jobs.display <= 1 || jobs.server == jobs.display) {
+        *message = @"请先启动 macOS GUI 与 DisplayStream";
         return NO;
     }
+    MacWSProcessGeneration server = MacWSReadProcessGeneration(jobs.server);
+    MacWSProcessGeneration display = MacWSReadProcessGeneration(jobs.display);
+    if (!server.pid || !display.pid) {
+        *message = @"无法确认 WindowServer 和 DisplayStream 状态，请稍后重试。";
+        return NO;
+    }
+    // Preparation and AppKit waits can outlive either service. Check the
+    // same process generations at handoff without another launchctl call.
+    BOOL (^presentationLive)(NSString **) = ^BOOL(NSString **error) {
+        if (MacWSSameProcess(server, MacWSReadProcessGeneration(server.pid)) &&
+            MacWSSameProcess(display, MacWSReadProcessGeneration(display.pid))) return YES;
+        *error = @"窗口服务已变化，请等待工作区就绪后重试。";
+        return NO;
+    };
 
-
-    pid_t existingPID = FindRunningRootExecutable(rootPath);
-    if (existingPID > 1) {
+    pid_t existingPID = TrackedApplicationOwner(rootPath);
+    if (!existingPID) existingPID = FindRunningRootExecutable(rootPath);
+    BOOL retiredWindowless = NO;
+    while (existingPID > 1) {
+        MacWSProcessGeneration owner = MacWSReadProcessGeneration(existingPID);
+        if (!CheckLaunchIdentity(owner, rootPath, message)) return NO;
         if (documentOpenPending) {
             BOOL endpointReady = WaitForAppInputEndpoint(
                 existingPID, MIN(timeout, 5.0));
+            if (!CheckLaunchIdentity(owner, rootPath, message) || !presentationLive(message))
+                return NO;
             if (!endpointReady) {
                 HostLog(@"launch-document reuse pid=%d executable=%@ "
                         "result=no-appinput-endpoint", existingPID,
@@ -3853,12 +4128,12 @@ static BOOL LaunchRootExecutable(const char *identifier,
             gActiveAppID = [@(identifier) copy];
             os_unfair_lock_unlock(&gStateLock);
             TrackApplicationSession(@(identifier), rootPath, existingPID);
+            RefreshUserApplicationRecord(rootPath, owner);
             HostLog(@"launch-document reuse id=%s pid=%d executable=%@ "
                     "endpoint=ready", identifier, existingPID, rootPath);
             *message = @"目标应用已在运行，文稿投递端点已就绪";
             return YES;
         }
-        int exitStatus = -1;
         BOOL finder = strcmp(identifier, "finder") == 0;
         BOOL reopenLifecycle = strcmp(identifier, "system-settings") == 0 ||
                                strcmp(identifier, "maps") == 0;
@@ -3879,18 +4154,26 @@ static BOOL LaunchRootExecutable(const char *identifier,
         // Finder retains its native Command-N browser transaction below.
         BOOL existingWindow = reopenLifecycle
             ? RequestApplicationReopen(existingPID, 8.0)
-            : WaitForWindowMetrics(existingPID, 0.15, &exitStatus);
-        if (existingWindow && strcmp(identifier, "system-settings") == 0)
-            existingWindow = WaitForSystemSettingsContent(12.0);
+            : WaitForWindowMetricsFlagsAfterGeneration(existingPID, 0.15,
+                MacWSStreamWindowVisible, 0, NULL, workspacePanel);
+        if (existingWindow && strcmp(identifier, "system-settings") == 0 &&
+            !CheckSettingsExtensionProcess(existingPID, 12.0, message))
+            return NO;
         if (!existingWindow && finder)
-            existingWindow = RequestFinderBrowserWindow(existingPID, 8.0);
+            existingWindow = RequestFinderBrowserWindow(existingPID, 8.0, NULL);
         if (!existingWindow && !finder && !reopenLifecycle)
             // Runtime-confirmed on Terminal pid 14367 (2026-08-06): a
             // successful AppKit reopen publishes its window metrics within
             // 400 ms.  A zero-window instance that has not answered after one
             // second never answered during the old 2.5-second grace either;
             // the additional wait only delayed the replacement launch.
-            existingWindow = RequestApplicationReopen(existingPID, 1.0);
+            existingWindow = ReopenForPresentation(existingPID, 1.0, workspacePanel, NULL);
+        if (!CheckLaunchIdentity(owner, rootPath, message) || !presentationLive(message))
+            return NO;
+        if (!existingWindow && (userLibrary || retiredWindowless)) {
+            *message = @"应用仍在运行，未发现独立窗口。请在完整工作区检查，已保留现有进程。";
+            return NO;
+        }
         if (!existingWindow) {
             // Runtime-confirmed on the default Terminal bootstrap: closing
             // its last represented iPad Scene leaves a healthy process with
@@ -3901,23 +4184,27 @@ static BOOL LaunchRootExecutable(const char *identifier,
             if (!TerminateWindowlessRootExecutable(existingPID, rootPath,
                                                     message))
                 return NO;
-            existingPID = 0;
+            // A second instance might have a usable window. Never retire
+            // multiple applications in response to one open request.
+            retiredWindowless = YES;
+            existingPID = TrackedApplicationOwner(rootPath);
         } else {
             os_unfair_lock_lock(&gStateLock);
             gActiveAppPID = existingPID;
             gActiveAppID = [@(identifier) copy];
             os_unfair_lock_unlock(&gStateLock);
             TrackApplicationSession(@(identifier), rootPath, existingPID);
+            RefreshUserApplicationRecord(rootPath, owner);
             HostLog(@"launch-app reuse id=%s pid=%d executable=%@ "
                     "identity=proc_pidpath",
                     identifier, existingPID, rootPath);
             *message = [NSString stringWithFormat:
-                @"%s 已在运行，正在打开现有窗口", identifier];
+                @"%@ 已在运行，正在打开现有窗口", userLibrary ? rootPath.lastPathComponent : @(identifier)];
             return YES;
         }
     }
 
-    if (!PrepareSystemApplicationCode(rootPath, message)) return NO;
+    if (!PrepareSystemApplicationCode(rootPath, message) || !presentationLive(message)) return NO;
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -3928,9 +4215,16 @@ static BOOL LaunchRootExecutable(const char *identifier,
         posix_spawn_file_actions_addclose(&actions, logFD);
     }
     const char *rootExecutable = rootPath.fileSystemRepresentation;
-    const char *ordinaryArgv[] = {kChrootExec, "0", "0", kRootFS,
+    // Ventura editors replace the original inode on save. A fresh system
+    // handler for a mobile-owned import must create that replacement as
+    // mobile too. Keep fixed profiles, live sessions and other opens intact.
+    BOOL userLogin = userLibrary || (documentOpenPending && userImport &&
+        ([rootPath hasPrefix:@"/System/Applications/"] ||
+         [rootPath hasPrefix:@"/System/Volumes/Preboot/Cryptexes/App/System/Applications/"]));
+    const char *login = userLogin ? "501" : "0";
+    const char *ordinaryArgv[] = {kChrootExec, login, login, kRootFS,
                                   rootExecutable, NULL};
-    const char *cleanStateArgv[] = {kChrootExec, "0", "0", kRootFS,
+    const char *cleanStateArgv[] = {kChrootExec, login, login, kRootFS,
         rootExecutable, "-ApplePersistenceIgnoreState", "YES", NULL};
     BOOL cleanState = strcmp(identifier, "terminal") == 0 ||
                       strcmp(identifier, "finder") == 0;
@@ -3945,8 +4239,12 @@ static BOOL LaunchRootExecutable(const char *identifier,
     pid_t pid = 0;
     char **childEnvironment = environ;
     char **ownedEnvironment = NULL;
-    const char *additions[8];
-    size_t additionCount = 0;
+    const char *additions[MacWSUserEnvironmentCount + 6];
+    size_t additionCount = userLogin ? MacWSUserEnvironment(kRootFS, additions) : 0;
+    // Provisioned apps also run in Ventura. Keep their existing account,
+    // preferences and temp directory while resolving guest tools there.
+    BOOL generic = UsesGenericAppLaunch(identifier, rootPath);
+    if (!userLogin && generic) additions[additionCount++] = MACWS_GUEST_COMMAND_PATH;
     BOOL nativeAGX = strcmp(identifier, "glassdemo") == 0 ||
         RootApplicationRequiresNativeMetal(rootPath);
     if (nativeAGX) {
@@ -3967,11 +4265,9 @@ static BOOL LaunchRootExecutable(const char *identifier,
         additions[additionCount++] = "CA_VSYNC_OFF=1";
         additions[additionCount++] = "MACWS_APP_DISPLAY_SETTLE_MS=750";
     }
-    if (strcmp(identifier, "glassdemo") == 0 ||
-        strcmp(identifier, "activity-monitor") == 0 ||
-               strcmp(identifier, "finder") == 0 ||
-               strcmp(identifier, "custom-path") == 0 ||
-               IsThirdPartyAppIdentifier(identifier)) {
+    if (!userLogin && (!strcmp(identifier, "glassdemo") ||
+        !strcmp(identifier, "activity-monitor") || !strcmp(identifier, "finder") ||
+        generic)) {
         // Runtime-confirmed by Amadine-2026-08-11-141854.ips: creating a
         // document made AppKit resolve a NIB image through NSWorkspace, which
         // dispatched LaunchServices bundle registration and recursively
@@ -4011,164 +4307,77 @@ static BOOL LaunchRootExecutable(const char *identifier,
         *message = [NSString stringWithFormat:@"拉起应用失败: %s", strerror(error)];
         return NO;
     }
+    // Capture the child's birth immediately. launchdchrootexec can still
+    // be switching to the requested login; publish only the final identity.
+    MacWSProcessGeneration owner = MacWSReadProcessGeneration(pid);
+    owner.uid = userLogin ? 501 : 0;
     HostLog(@"launch-app id=%s pid=%d executable=%@", identifier, pid,
             rootPath);
+    // A document can itself create the first window. Do not send a
+    // reopen event while the caller is waiting to deliver that document.
+    MacWSLaunchExit launch = {.child = pid, .status = -1};
+    BOOL ready;
+    if (documentOpenPending) {
+        ready = WaitForLaunchEndpoint(pid, MIN(timeout, 10.0), &launch);
+    } else if (!strcmp(identifier, "finder")) {
+        ready = RequestFinderBrowserWindow(pid, timeout, &launch);
+    } else if (!strcmp(identifier, "system-settings") || !strcmp(identifier, "maps")) {
+        ready = ReopenForPresentation(pid, timeout, NULL, &launch);
+    } else if (generic) {
+        // Runtime-confirmed with Amadine pid 60156/60398 on 2026-08-11:
+        // the application stayed at entryCount=0 with a live endpoint.
+        // A bare executable launch needs the ordinary AppKit reopen
+        // lifecycle if it does not publish its own initial window.
+        ready = WaitForInitialApplicationWindow(pid, timeout, &launch, workspacePanel);
+    } else {
+        ready = WaitForWindowMetrics(pid, timeout, &launch);
+    }
+
+    // Keep ownership independent from presentation. An exact live child
+    // may still open a document or need to quit with its workspace after
+    // the display service changes. Never publish it as active on failure.
+    BOOL verified = launch.status < 0 && CheckLaunchIdentity(owner, rootPath, message);
+    if (launch.status >= 0 || (!verified && MacWSTryReapLaunch(pid, &launch))) {
+        *message = MacWSLaunchExitMessage(rootPath.lastPathComponent, launch,
+                                          documentOpenPending, userLibrary);
+        return NO;
+    }
+    if (verified) TrackApplicationSession(@(identifier), rootPath, pid);
+    BeginApplicationChildReaper(pid, @(identifier));
+    if (!verified || !presentationLive(message)) return NO;
+    if (!ready) {
+        *message = documentOpenPending ? @"目标应用已启动，但文稿投递端点未就绪" :
+            [NSString stringWithFormat:
+                @"%@ 已启动，但 %.0f 秒内没有发布可捕获的 AppKit 窗口",
+                rootPath.lastPathComponent, timeout];
+        return NO;
+    }
+    if (!documentOpenPending && !strcmp(identifier, "system-settings") &&
+        (!CheckSettingsExtensionProcess(pid, 12.0, message) ||
+         !CheckLaunchIdentity(owner, rootPath, message) || !presentationLive(message)))
+        return NO;
+
     os_unfair_lock_lock(&gStateLock);
     gActiveAppPID = pid;
     gActiveAppID = [@(identifier) copy];
     os_unfair_lock_unlock(&gStateLock);
-    TrackApplicationSession(@(identifier), rootPath, pid);
-    if (JobHasPID(kDisplayLabel, NULL)) {
-        if (documentOpenPending) {
-            BOOL endpointReady = WaitForAppInputEndpoint(pid,
-                                                          MIN(timeout, 10.0));
-            if (!endpointReady) {
-                os_unfair_lock_lock(&gStateLock);
-                if (gActiveAppPID == pid) {
-                    gActiveAppPID = 0;
-                    gActiveAppID = @"";
-                }
-                os_unfair_lock_unlock(&gStateLock);
-                *message = @"目标应用已启动，但文稿投递端点未就绪";
-                BeginApplicationChildReaper(pid, @(identifier));
-                return NO;
-            }
-            HostLog(@"launch-document process-ready id=%s pid=%d "
-                    "executable=%@ endpoint=ready", identifier, pid,
-                    rootPath);
-            *message = @"目标应用与文稿投递端点已就绪";
-            BeginApplicationChildReaper(pid, @(identifier));
-            return YES;
-        }
-        int exitStatus = -1;
-        BOOL finder = strcmp(identifier, "finder") == 0;
-        BOOL reopenLifecycle = strcmp(identifier, "system-settings") == 0 ||
-                               strcmp(identifier, "maps") == 0;
-        BOOL customPath = strcmp(identifier, "custom-path") == 0 ||
-                          IsThirdPartyAppIdentifier(identifier);
-        BOOL windowReady = NO;
-        if (finder) {
-            windowReady = RequestFinderBrowserWindow(pid, timeout);
-        } else if (reopenLifecycle) {
-            windowReady = RequestApplicationReopen(pid, timeout);
-        } else if (customPath) {
-            // Runtime-confirmed with Amadine pid 60156/60398 on 2026-08-11:
-            // the application remained healthy with a live AppInput endpoint,
-            // while its valid metrics catalog stayed at entryCount=0 for more
-            // than one minute.  A bare executable launch has no LaunchServices
-            // AppleEvent to perform the ordinary Dock/open lifecycle.  Give a
-            // third-party app a chance to publish its initial NSWindow while
-            // waiting for its endpoint, then deliver NSApplication reopen
-            // process.  This is the same generic lifecycle used when reusing a
-            // windowless process above, not an app-name exception or a
-            // synthetic window-success witness.
-            windowReady = WaitForInitialApplicationWindow(pid, timeout,
-                                                           &exitStatus);
-        } else {
-            windowReady = WaitForWindowMetrics(pid, timeout, &exitStatus);
-        }
-        if (windowReady && strcmp(identifier, "system-settings") == 0)
-            windowReady = WaitForSystemSettingsContent(12.0);
-        if (!windowReady) {
-            os_unfair_lock_lock(&gStateLock);
-            if (gActiveAppPID == pid) {
-                gActiveAppPID = 0;
-                gActiveAppID = @"";
-            }
-            os_unfair_lock_unlock(&gStateLock);
-            if (exitStatus >= 0 && WIFEXITED(exitStatus)) {
-                *message = [NSString stringWithFormat:
-                    @"%s 在发布 AppKit 窗口前退出（状态 %d）",
-                    identifier, WEXITSTATUS(exitStatus)];
-            } else if (exitStatus >= 0 && WIFSIGNALED(exitStatus)) {
-                *message = [NSString stringWithFormat:
-                    @"%s 在发布 AppKit 窗口前被信号 %d 终止",
-                    identifier, WTERMSIG(exitStatus)];
-            } else {
-                *message = [NSString stringWithFormat:
-                    @"%s 已启动，但 %.0f 秒内没有发布可捕获的 AppKit 窗口",
-                    identifier, timeout];
-            }
-            BeginApplicationChildReaper(pid, @(identifier));
-            return NO;
-        }
-        HostLog(@"launch-app window-ready id=%s pid=%d path=DisplayStream",
-                identifier, pid);
+    RefreshUserApplicationRecord(rootPath, owner);
+    if (documentOpenPending) {
+        HostLog(@"launch-document process-ready id=%s pid=%d executable=%@ endpoint=ready",
+                identifier, pid, rootPath);
+        *message = @"目标应用与文稿投递端点已就绪";
+    } else if (workspacePanel && *workspacePanel) {
+        HostLog(@"launch-app workspace-panel id=%s pid=%d", identifier, pid);
+        *message = @"应用面板已显示，请在完整工作区中继续";
     } else {
-        *message = @"DisplayStream 服务未运行";
-        BeginApplicationChildReaper(pid, @(identifier));
-        return NO;
+        HostLog(@"launch-app window-ready id=%s pid=%d path=DisplayStream", identifier, pid);
+        *message = [NSString stringWithFormat:@"%@ 窗口已就绪", rootPath.lastPathComponent];
     }
-    BeginApplicationChildReaper(pid, @(identifier));
     return YES;
 }
 
-static NSString *ResolveExecutableRootPath(const char *requestedPath,
-                                           NSString **errorOut) {
-    if (!requestedPath || requestedPath[0] != '/' ||
-        strlen(requestedPath) >= PATH_MAX) {
-        if (errorOut) *errorOut = @"请输入 macOS 绝对路径";
-        return nil;
-    }
-    NSString *rootPath = [@(requestedPath) stringByStandardizingPath];
-    NSString *hostPath = [@("/var/mnt/rootfs") stringByAppendingString:rootPath];
-    BOOL directory = NO;
-    if (![NSFileManager.defaultManager fileExistsAtPath:hostPath
-                                            isDirectory:&directory]) {
-        if (errorOut) *errorOut = @"路径不存在";
-        return nil;
-    }
-    if (directory) {
-        NSString *plistPath = [hostPath stringByAppendingPathComponent:
-            @"Contents/Info.plist"];
-        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-        NSString *executable = plist[@"CFBundleExecutable"];
-        if (!executable.length) {
-            if (errorOut) *errorOut = @"该目录不是可启动的 macOS App";
-            return nil;
-        }
-        rootPath = [[rootPath stringByAppendingPathComponent:@"Contents/MacOS"]
-            stringByAppendingPathComponent:executable];
-        hostPath = [@("/var/mnt/rootfs") stringByAppendingString:rootPath];
-    }
-    char resolvedRoot[PATH_MAX] = {0};
-    char resolved[PATH_MAX] = {0};
-    if (!realpath("/var/mnt/rootfs", resolvedRoot)) {
-        HostLog(@"launch-path reject stage=root-realpath errno=%d (%s)",
-                errno, strerror(errno));
-        if (errorOut) *errorOut = @"解析后的文件不可执行";
-        return nil;
-    }
-    if (!realpath(hostPath.fileSystemRepresentation, resolved)) {
-        HostLog(@"launch-path reject stage=target-realpath path=%@ errno=%d (%s)",
-                hostPath, errno, strerror(errno));
-        if (errorOut) *errorOut = @"解析后的文件不可执行";
-        return nil;
-    }
-    size_t rootLength = strlen(resolvedRoot);
-    // iPadOS canonicalizes /var to /private/var.  Compare two canonical paths
-    // and require a component boundary: the old literal-prefix check rejected
-    // every valid app, while a boundary-less prefix would admit sibling paths
-    // such as /private/var/mnt/rootfs-escape.
-    struct stat executableStatus = {0};
-    BOOL executableFile = stat(resolved, &executableStatus) == 0 &&
-        S_ISREG(executableStatus.st_mode) &&
-        (executableStatus.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
-    if (strncmp(resolved, resolvedRoot, rootLength) != 0 ||
-        resolved[rootLength] != '/' || !executableFile) {
-        HostLog(@"launch-path reject stage=boundary-or-mode root=%s "
-                "target=%s boundary=%d mode=%#o errno=%d (%s)",
-                resolvedRoot, resolved, (int)(unsigned char)resolved[rootLength],
-                executableStatus.st_mode, errno, strerror(errno));
-        if (errorOut) *errorOut = @"解析后的文件不可执行";
-        return nil;
-    }
-    HostLog(@"launch-path accepted requested=%s executable=%s",
-            requestedPath, resolved + rootLength);
-    return [NSString stringWithUTF8String:resolved + rootLength];
-}
-
-static BOOL LaunchAllowedApp(const char *identifier, NSString **message);
+static BOOL LaunchAllowedApp(const char *identifier, BOOL documentOpenPending,
+                             NSString **message);
 
 static BOOL LaunchGeekbench(NSString **message) {
     NSString *rootPath = @(kGeekbenchExecutable);
@@ -4233,8 +4442,7 @@ static BOOL LaunchGeekbench(NSString **message) {
         *message = @"Geekbench 独立任务没有进入实际 GUI 程序";
         return NO;
     }
-    int exitStatus = -1;
-    BOOL windowReady = WaitForWindowMetrics(jobPID, 8.0, &exitStatus);
+    BOOL windowReady = WaitForWindowMetrics(jobPID, 8.0, NULL);
     if (!windowReady)
         windowReady = RequestApplicationReopen(jobPID, 3.0);
     if (!windowReady) {
@@ -4253,49 +4461,50 @@ static BOOL LaunchGeekbench(NSString **message) {
 }
 
 static BOOL LaunchRequestedPath(const char *requestedPath,
-                                BOOL documentOpenPending,
-                                NSString **message) {
+                                BOOL documentOpenPending, BOOL userImport,
+                                NSString **message, BOOL *workspacePanel,
+                                NSString **resolvedExecutable) {
     NSString *error = nil;
-    NSString *rootPath = ResolveExecutableRootPath(requestedPath, &error);
+    NSString *rootPath = ResolveExecutableRootPath(kRootFS, requestedPath, &error);
     if (!rootPath) {
         *message = error ?: @"无法解析路径";
         return NO;
     }
+    if (resolvedExecutable) *resolvedExecutable = rootPath;
     // A Dock tile and Control Center must enter the same application launch
     // transaction.  Preserve the special lifecycle already proven for Maps,
     // VS Code, System Settings, Finder and the other packaged apps instead of
     // reducing a resolved bundle URL to a bare generic exec.
-    if ([rootPath isEqualToString:@(kVSCodeExecutable)] ||
-        [rootPath isEqualToString:@(kVSCodeBundleExecutable)])
-        return LaunchAllowedApp("vscode", message);
     if ([rootPath isEqualToString:@(kGeekbenchExecutable)])
         return LaunchGeekbench(message);
-    if ([rootPath isEqualToString:@(kAsphaltExecutable)])
-        return LaunchAllowedApp("asphalt", message);
-    if ([rootPath isEqualToString:@(kWeatherExecutable)])
-        return LaunchAllowedApp("weather", message);
-    if ([rootPath isEqualToString:@(kSteamOuterExecutable)] ||
-        [rootPath isEqualToString:@(kSteamLiveExecutable)])
-        return LaunchAllowedApp("steam", message);
-    for (NSUInteger index = 0;
-         index < sizeof(kAllowedApps) / sizeof(kAllowedApps[0]); index++) {
-        if ([rootPath isEqualToString:@(kAllowedApps[index].rootPath)])
-            return LaunchAllowedApp(kAllowedApps[index].identifier, message);
+    const char *shortcut = ShortcutForGuestExecutable(rootPath);
+    if (shortcut) return LaunchAllowedApp(shortcut, documentOpenPending, message);
+    int library = -1;
+    if ([rootPath hasPrefix:@MACWS_USER_APP_ROOT]) {
+        library = MacWSLockUserApplication(kRootFS, rootPath, message);
+        if (library < 0) return NO;
     }
-    return LaunchRootExecutable("custom-path", rootPath,
+    BOOL launched = LaunchRootExecutable("custom-path", rootPath,
         "/var/mobile/Library/Logs/CustomApp.host.log", 30.0,
-        documentOpenPending, message);
+        documentOpenPending, userImport, message, workspacePanel);
+    if (library >= 0) close(library);
+    return launched;
 }
 
-static BOOL LaunchAllowedApp(const char *identifier, NSString **message) {
+static BOOL LaunchAllowedApp(const char *identifier, BOOL documentOpenPending,
+                             NSString **message) {
     if (identifier && strcmp(identifier, "vscode") == 0)
-        return LaunchVSCode(message);
+        return LaunchVSCode(documentOpenPending, message);
     if (identifier && strcmp(identifier, "maps") == 0)
         return LaunchMapsViaUIKitCarrier(message);
     if (identifier && strcmp(identifier, "weather") == 0)
         return LaunchWeatherViaUIKitCarrier(message);
     if (identifier && strcmp(identifier, "steam") == 0)
-        return LaunchSteam(message);
+        return LaunchSteam(YES, message);
+    if (identifier && strcmp(identifier, MACWS_CONTROL_APP_CS2) == 0)
+        return LaunchCS2(NO, message);
+    if (identifier && strcmp(identifier, MACWS_CONTROL_APP_CS2_ONLINE) == 0)
+        return LaunchCS2(YES, message);
     if (identifier && strcmp(identifier, "asphalt") == 0)
         return LaunchAsphaltViaUIKitCarrier(message);
     const AllowedApp *app = NULL;
@@ -4311,9 +4520,8 @@ static BOOL LaunchAllowedApp(const char *identifier, NSString **message) {
     }
     if (strcmp(identifier, "system-settings") == 0) {
         if (!EnsureRunningBoardSettingsBridge(message)) return NO;
-        if (!EnsureSystemSettingsExtensionRuntime(message)) return NO;
         BOOL repaired = NO;
-        if (!EnsureSystemSettingsCatalog(&repaired, message)) return NO;
+        if (!PrepareSettingsExtensions(&repaired, message)) return NO;
         if (repaired) {
             NSString *rootPath = @(app->rootPath);
             pid_t cachedPID = FindRunningRootExecutable(rootPath);
@@ -4321,8 +4529,17 @@ static BOOL LaunchAllowedApp(const char *identifier, NSString **message) {
                     cachedPID, rootPath, message)) return NO;
         }
     }
+    // A document is itself the opening event. An ordinary app can publish
+    // its AppInput endpoint before it has any windows. Do not send a second
+    // reopen event or discard a healthy windowless owner while awaiting it.
+    // Finder needs its browser transaction and Settings an extension process.
+    BOOL endpointOnly = documentOpenPending &&
+        strcmp(identifier, "finder") != 0 &&
+        strcmp(identifier, "system-settings") != 0 &&
+        strcmp(identifier, "glassdemo") != 0;
     if (!LaunchRootExecutable(identifier, @(app->rootPath), app->logPath,
-                              30.0, NO, message)) return NO;
+                              30.0, endpointOnly, NO, message, NULL)) return NO;
+    if (endpointOnly) return YES;
     if (strcmp(identifier, "glassdemo") == 0) {
         *message = @"GlassDemo 窗口已就绪；从窗口列表打开后即可直接触控";
     } else {
@@ -4332,199 +4549,18 @@ static BOOL LaunchAllowedApp(const char *identifier, NSString **message) {
     return YES;
 }
 
-static NSArray<NSString *> *ValidatedDocumentPaths(
-        xpc_object_t request, NSString **message) {
-    xpc_object_t values = xpc_dictionary_get_value(
-        request, MACWS_CONTROL_KEY_DOCUMENT_PATHS);
-    if (!values || xpc_get_type(values) != XPC_TYPE_ARRAY) {
-        if (message) *message = @"缺少文稿路径列表";
-        return nil;
-    }
-    size_t count = xpc_array_get_count(values);
-    if (count == 0 || count > 128) {
-        if (message) *message = @"文稿数量必须在 1 到 128 之间";
-        return nil;
-    }
-    char resolvedRoot[PATH_MAX] = {0};
-    if (!realpath(kRootFS, resolvedRoot)) {
-        if (message) *message = @"无法解析 macOS 根目录";
-        return nil;
-    }
-    size_t rootLength = strlen(resolvedRoot);
-    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:count];
-    for (size_t index = 0; index < count; index++) {
-        xpc_object_t value = xpc_array_get_value(values, index);
-        const char *requested = value && xpc_get_type(value) == XPC_TYPE_STRING
-            ? xpc_string_get_string_ptr(value) : NULL;
-        if (!requested || requested[0] != '/' ||
-            strlen(requested) >= PATH_MAX) {
-            if (message) *message = @"文稿路径不是有效的 macOS 绝对路径";
-            return nil;
-        }
-        NSString *rootPath = [@(requested) stringByStandardizingPath];
-        NSString *hostPath = [@(kRootFS) stringByAppendingString:rootPath];
-        char resolved[PATH_MAX] = {0};
-        struct stat status = {0};
-        if (!realpath(hostPath.fileSystemRepresentation, resolved) ||
-            strncmp(resolved, resolvedRoot, rootLength) != 0 ||
-            resolved[rootLength] != '/' || stat(resolved, &status) != 0 ||
-            !S_ISREG(status.st_mode)) {
-            HostLog(@"open-documents reject index=%zu requested=%s "
-                    "resolved=%s errno=%d (%s)", index, requested,
-                    resolved[0] ? resolved : "(none)", errno,
-                    strerror(errno));
-            if (message) *message = @"文稿不在受控 macOS 根目录内，或不是普通文件";
-            return nil;
-        }
-        [paths addObject:rootPath];
-    }
-    return paths;
-}
-
-static BOOL WriteAllBytes(int descriptor, const void *bytes, size_t length) {
-    const uint8_t *cursor = bytes;
-    while (length != 0) {
-        ssize_t count = write(descriptor, cursor, length);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return NO;
-        cursor += (size_t)count;
-        length -= (size_t)count;
-    }
-    return YES;
-}
-
-static void OpenDocumentHostPaths(pid_t targetPID, uint64_t nonce,
-                                  char *sidecar, size_t sidecarSize,
-                                  char *ack, size_t ackSize) {
-    snprintf(sidecar, sidecarSize, "%s%s.%d.%016llx.plist", kRootFS,
-             MACWS_OPEN_DOCUMENT_SIDECAR_PREFIX, targetPID,
-             (unsigned long long)nonce);
-    snprintf(ack, ackSize, "%s%s_ack.%d.%016llx.bin", kRootFS,
-             MACWS_OPEN_DOCUMENT_SIDECAR_PREFIX, targetPID,
-             (unsigned long long)nonce);
-}
-
-static BOOL PublishOpenDocumentSidecar(pid_t targetPID, uint64_t nonce,
-                                       NSArray<NSString *> *paths,
-                                       char *sidecarOut,
-                                       size_t sidecarOutSize,
-                                       NSString **message) {
-    char ack[PATH_MAX] = {0};
-    OpenDocumentHostPaths(targetPID, nonce, sidecarOut, sidecarOutSize,
-                          ack, sizeof(ack));
-    NSDictionary *payload = @{
-        @"version": @1,
-        @"nonce": @(nonce),
-        @"target_pid": @(targetPID),
-        @"paths": paths,
-    };
-    NSError *serializationError = nil;
-    NSData *data = [NSPropertyListSerialization
-        dataWithPropertyList:payload
-                      format:NSPropertyListBinaryFormat_v1_0
-                     options:0
-                       error:&serializationError];
-    if (!data) {
-        if (message) *message = [NSString stringWithFormat:
-            @"无法构造文稿投递数据：%@",
-            serializationError.localizedDescription ?: @"未知错误"];
-        return NO;
-    }
-    char temporary[PATH_MAX] = {0};
-    int pathLength = snprintf(temporary, sizeof(temporary), "%s.new.%d",
-                              sidecarOut, getpid());
-    if (pathLength <= 0 || (size_t)pathLength >= sizeof(temporary)) {
-        if (message) *message = @"文稿投递路径过长";
-        return NO;
-    }
-    (void)unlink(temporary);
-    (void)unlink(sidecarOut);
-    (void)unlink(ack);
-    int descriptor = open(temporary,
-        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (descriptor < 0) {
-        if (message) *message = [NSString stringWithFormat:
-            @"无法创建文稿投递数据（errno=%d）", errno];
-        return NO;
-    }
-    BOOL written = WriteAllBytes(descriptor, data.bytes, data.length) &&
-        fsync(descriptor) == 0;
-    int savedError = written ? 0 : (errno ?: EIO);
-    if (close(descriptor) != 0 && written) {
-        written = NO;
-        savedError = errno;
-    }
-    if (written && rename(temporary, sidecarOut) != 0) {
-        written = NO;
-        savedError = errno;
-    }
-    if (!written) {
-        (void)unlink(temporary);
-        if (message) *message = [NSString stringWithFormat:
-            @"无法发布文稿投递数据（errno=%d）", savedError];
-    }
-    return written;
-}
-
-static BOOL WaitForOpenDocumentAck(pid_t targetPID, uint64_t nonce,
-                                   uint32_t expectedCount,
-                                   NSTimeInterval timeout) {
-    char sidecar[PATH_MAX] = {0};
-    char ackPath[PATH_MAX] = {0};
-    OpenDocumentHostPaths(targetPID, nonce, sidecar, sizeof(sidecar),
-                          ackPath, sizeof(ackPath));
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
-    BOOL accepted = NO;
-    while (deadline.timeIntervalSinceNow > 0) {
-        int descriptor = open(ackPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (descriptor >= 0) {
-            MacWSOpenDocumentAck ack = {0};
-            struct stat status = {0};
-            ssize_t count = read(descriptor, &ack, sizeof(ack));
-            BOOL complete = fstat(descriptor, &status) == 0 &&
-                count == (ssize_t)sizeof(ack) &&
-                status.st_size == (off_t)sizeof(ack) &&
-                S_ISREG(status.st_mode) && status.st_nlink == 1 &&
-                (status.st_mode & 022) == 0;
-            close(descriptor);
-            if (complete && ack.magic == MACWS_OPEN_DOCUMENT_ACK_MAGIC &&
-                ack.version == MACWS_OPEN_DOCUMENT_ACK_VERSION &&
-                ack.size == sizeof(ack) && ack.nonce == nonce &&
-                ack.targetPID == targetPID &&
-                ack.acceptedCount == expectedCount) {
-                accepted = YES;
-                break;
-            }
-        }
-        if (kill(targetPID, 0) != 0 && errno == ESRCH) break;
-        usleep(20000);
-    }
-    (void)unlink(ackPath);
-    if (!accepted) (void)unlink(sidecar);
-    return accepted;
-}
-
 static NSString *ResolveImportedDocumentApplication(NSString *path,
                                                      NSString **message) {
     // Resolve inside macOS LaunchServices, not against iOS's file handlers.
     // This subprocess only resolves; it must not call hostd while hostd waits.
-    NSString *output = [@"/tmp/macws-document-handler-"
+    NSString *output = [@"/private/tmp/macws-document-handler-"
         stringByAppendingFormat:@"%@.plist", NSUUID.UUID.UUIDString];
     NSString *hostOutput = [@(kRootFS) stringByAppendingString:output];
-    const char *arguments[] = {
-        "/var/jb/usr/bin/timeout", "-k", "2", "15",
-        "/var/jb/usr/macOS/bin/launchdchrootexec", "0", "0", kRootFS,
-        "/usr/local/bin/macwsworkspacectl", "resolve-document",
-        path.fileSystemRepresentation, output.fileSystemRepresentation, NULL
-    };
-    int result = RunCommand(arguments, YES);
-    NSDictionary *resolved = result == 0
-        ? [NSDictionary dictionaryWithContentsOfFile:hostOutput] : nil;
+    int result = RunUserWorkspaceTask("resolve-document", path, output);
+    NSString *application = result == 0
+        ? MacWSReadDocumentHandler(kRootFS, hostOutput, path) : nil;
     (void)unlink(hostOutput.fileSystemRepresentation);
-    NSString *application = [resolved[@"application_path"]
-        isKindOfClass:NSString.class] ? resolved[@"application_path"] : nil;
-    if (![resolved[@"document_path"] isEqual:path] ||
-        !application.isAbsolutePath) {
+    if (!application) {
         if (message) *message = @"macOS 没有找到此文件的打开方式；导入副本仍保留在 MacWS Imports 中";
         return nil;
     }
@@ -4532,1439 +4568,34 @@ static NSString *ResolveImportedDocumentApplication(NSString *path,
     return application;
 }
 
+// gActiveAppPID is UI state and can refer to an unrelated prior request.
+// Look up the exact session this serialized launch just registered. Only
+// production launchers that change executable may translate the guest path.
+static pid_t DocumentApplicationOwner(NSString *rootPath) {
+    if ([rootPath isEqualToString:@(kVSCodeBundleExecutable)])
+        rootPath = @(kVSCodeExecutable);
+    if ([rootPath isEqualToString:@(kSteamOuterExecutable)] ||
+        [rootPath isEqualToString:@(kSteamLiveExecutable)])
+        return FindRunningSteamExecutable();
+    return [gApplicationSessions selectedOwnerOfExecutable:rootPath];
+}
+
+static BOOL LaunchDocumentApplication(const char *application, BOOL userImport,
+                                      NSString **executable, NSString **message) {
+    return LaunchRequestedPath(application, YES, userImport, message, NULL, executable);
+}
+
 static BOOL OpenDocumentsRequest(xpc_object_t request, pid_t *targetPIDOut,
                                  NSString **message) {
-    NSArray<NSString *> *paths = ValidatedDocumentPaths(request, message);
-    if (!paths) return NO;
-    const char *applicationPath = xpc_dictionary_get_string(
-        request, MACWS_CONTROL_KEY_APP_PATH);
-    NSString *resolvedApplication = nil;
-    if (!applicationPath || !*applicationPath) {
-        // Open-In submits one imported document per transaction. Finder's
-        // existing explicit-app, multi-document transaction is unchanged.
-        if (paths.count != 1 ||
-            ![paths.firstObject hasPrefix:@"/Users/Shared/MacWS Imports/"]) {
-            if (message) *message = @"自动打开方式仅接受一个已导入的文稿";
-            return NO;
-        }
-        resolvedApplication = ResolveImportedDocumentApplication(
-            paths.firstObject, message);
-        if (!resolvedApplication) return NO;
-        applicationPath = resolvedApplication.fileSystemRepresentation;
-    }
-    if (!LaunchRequestedPath(applicationPath, YES, message)) return NO;
-    os_unfair_lock_lock(&gStateLock);
-    pid_t targetPID = gActiveAppPID;
-    os_unfair_lock_unlock(&gStateLock);
-    if (targetPID <= 1 || !WaitForAppInputEndpoint(targetPID, 2.0)) {
-        if (message) *message = @"目标应用没有可用的 AppKit 文稿端点";
-        return NO;
-    }
-    uint64_t nonce = 0;
-    do {
-        nonce = ((uint64_t)arc4random() << 32) | arc4random();
-    } while (nonce == 0);
-    char sidecar[PATH_MAX] = {0};
-    if (!PublishOpenDocumentSidecar(targetPID, nonce, paths, sidecar,
-                                    sizeof(sidecar), message)) return NO;
-    static _Atomic uint32_t sequence = 0;
-    MacWSInputRecord record = {
-        .magic = MACWS_INPUT_MAGIC,
-        .version = MACWS_INPUT_VERSION,
-        .kind = MacWSInputKindOpenDocuments,
-        .sceneID = nonce,
-        .x = 0.0f,
-        .y = 0.0f,
-        .frameWidth = 1,
-        .frameHeight = 1,
-        .targetPID = targetPID,
-        .source = MacWSInputSourceUnknown,
-        .sampleSequence = atomic_fetch_add(&sequence, 1) + 1,
+    const MacWSDocumentServices services = {
+        .rootFS = kRootFS,
+        .defaultHandler = ResolveImportedDocumentApplication,
+        .launch = LaunchDocumentApplication,
+        .owner = DocumentApplicationOwner,
+        .waitForEndpoint = WaitForAppInputEndpoint,
+        .send = SendAppInputRecord,
     };
-    int sendError = 0;
-    if (!SendAppInputRecord(targetPID, &record, &sendError)) {
-        (void)unlink(sidecar);
-        if (message) *message = [NSString stringWithFormat:
-            @"无法投递 AppKit 文稿事件（errno=%d）", sendError];
-        return NO;
-    }
-    // The acknowledgement is written only after the target's real AppKit
-    // delegate returns. Runtime witness 1788787445.832..1788787453.912 showed
-    // Preview opening the document while the former eight-second deadline
-    // expired first; the subsequent window was published at 1788787468.522.
-    // Keep the success criterion unchanged and wait for that real handler
-    // completion through a cold-launch-sized bounded interval.
-    BOOL accepted = WaitForOpenDocumentAck(
-        targetPID, nonce, (uint32_t)paths.count, 30.0);
-    HostLog(@"open-documents app=%s pid=%d nonce=%016llx count=%lu "
-            "result=%@", applicationPath ?: "(nil)", targetPID,
-            (unsigned long long)nonce, (unsigned long)paths.count,
-            accepted ? @"appkit-accepted" : @"ack-timeout");
-    if (!accepted) {
-        if (message) *message = @"目标应用没有确认 AppKit 文稿事件";
-        return NO;
-    }
-    if (targetPIDOut) *targetPIDOut = targetPID;
-    if (message) *message = [NSString stringWithFormat:
-        @"已由目标应用接收 %lu 个文稿", (unsigned long)paths.count];
-    return YES;
-}
-
-static BOOL IsSteamSemaphoreName(const char *name) {
-    if (!name || strnlen(name, 112) >= 112) return NO;
-    return strncmp(name, "/BSem/", 6) == 0 ||
-        strncmp(name, "/Evt/", 5) == 0 ||
-        strncmp(name, "/MTX/", 5) == 0;
-}
-
-static BOOL IsSteamSemaphoreOperation(const char *operation) {
-    return operation &&
-        (!strcmp(operation, MACWS_STEAM_SEM_OP_OPEN) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_RECREATE) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_CLOSE) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_UNLINK) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_RESET) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_DELAY) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_TRYWAIT) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_WAIT_POLL) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_POST) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_GETVALUE) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_REGISTER_WAIT) ||
-         !strcmp(operation, MACWS_STEAM_SEM_OP_NOTIFY));
-}
-
-static BOOL IsSteamMachRendezvousName(const char *name) {
-    static const char prefix[] = MACWS_STEAM_MACH_RENDEZVOUS_PREFIX;
-    if (!name || strncmp(name, prefix, sizeof(prefix) - 1) != 0 ||
-        strnlen(name, 128) >= 128) return NO;
-    const char *suffix = name + sizeof(prefix) - 1;
-    if (!*suffix) return NO;
-    for (const char *cursor = suffix; *cursor; cursor++) {
-        if (*cursor < '0' || *cursor > '9') return NO;
-    }
-    return YES;
-}
-
-static BOOL IsSteamMachRendezvousOperation(const char *operation) {
-    return operation &&
-        (!strcmp(operation, MACWS_STEAM_MACH_OP_REGISTER) ||
-         !strcmp(operation, MACWS_STEAM_MACH_OP_LOOKUP));
-}
-
-static BOOL ReplySteamMachRendezvous(xpc_object_t request, int error,
-                                     mach_port_t sendPort) {
-    xpc_connection_t peer = xpc_dictionary_get_remote_connection(request);
-    xpc_object_t reply = xpc_dictionary_create_reply(request);
-    if (!peer || !reply) return NO;
-    xpc_dictionary_set_int64(reply, MACWS_STEAM_MACH_KEY_ERROR, error);
-    if (error == 0 && MACH_PORT_VALID(sendPort))
-        xpc_dictionary_set_mach_send(
-            reply, MACWS_STEAM_MACH_KEY_PORT, sendPort);
-    xpc_connection_send_message(peer, reply);
-    return YES;
-}
-
-static void ServeSteamMachRendezvousRequest(xpc_object_t request,
-                                            const char *operation) {
-    const char *name = xpc_dictionary_get_string(
-        request, MACWS_STEAM_MACH_KEY_NAME);
-    if (!IsSteamMachRendezvousName(name)) {
-        ReplySteamMachRendezvous(request, EINVAL, MACH_PORT_NULL);
-        return;
-    }
-    NSString *key = @(name);
-    BOOL registerOperation =
-        !strcmp(operation, MACWS_STEAM_MACH_OP_REGISTER);
-    mach_port_t registeredPort = registerOperation
-        ? xpc_dictionary_copy_mach_send(
-            request, MACWS_STEAM_MACH_KEY_PORT)
-        : MACH_PORT_NULL;
-    if (registerOperation && !MACH_PORT_VALID(registeredPort)) {
-        ReplySteamMachRendezvous(request, EINVAL, MACH_PORT_NULL);
-        return;
-    }
-
-    dispatch_async(gSteamMachRendezvousQueue, ^{
-        if (registerOperation) {
-            NSNumber *previous = gSteamMachRendezvousPorts[key];
-            if (!previous && gSteamMachRendezvousPorts.count >= 64) {
-                // PID-qualified entries cannot be reused by a later browser.
-                // Keep the broker bounded across repeated failed launches.
-                NSString *oldest = gSteamMachRendezvousPorts.allKeys.firstObject;
-                NSNumber *stale = oldest
-                    ? gSteamMachRendezvousPorts[oldest] : nil;
-                if (oldest) [gSteamMachRendezvousPorts removeObjectForKey:oldest];
-                if (stale && MACH_PORT_VALID(stale.unsignedIntValue))
-                    (void)mach_port_deallocate(
-                        mach_task_self(), stale.unsignedIntValue);
-            }
-            if (previous && MACH_PORT_VALID(previous.unsignedIntValue))
-                (void)mach_port_deallocate(
-                    mach_task_self(), previous.unsignedIntValue);
-            gSteamMachRendezvousPorts[key] = @(registeredPort);
-            HostLog(@"Steam Mach rendezvous registered name=%@ port=%u",
-                    key, registeredPort);
-            ReplySteamMachRendezvous(request, 0, MACH_PORT_NULL);
-            return;
-        }
-
-        NSNumber *stored = gSteamMachRendezvousPorts[key];
-        mach_port_t sendPort = stored
-            ? (mach_port_t)stored.unsignedIntValue : MACH_PORT_NULL;
-        if (!MACH_PORT_VALID(sendPort)) {
-            ReplySteamMachRendezvous(request, ENOENT, MACH_PORT_NULL);
-            return;
-        }
-        HostLog(@"Steam Mach rendezvous lookup name=%@ port=%u",
-                key, sendPort);
-        ReplySteamMachRendezvous(request, 0, sendPort);
-    });
-}
-
-static BOOL WriteSteamSemaphoreWaitReply(int descriptor, int error,
-                                         uint64_t generation,
-                                         uint32_t value,
-                                         uint64_t requestID) {
-    MacWSSteamSemaphoreWaitReply reply = {
-        .magic = MACWS_STEAM_SEM_WAIT_MAGIC,
-        .version = MACWS_STEAM_SEM_VERSION,
-        .error = error,
-        .value = value,
-        .generation = generation,
-        .requestID = requestID,
-    };
-    const uint8_t *cursor = (const uint8_t *)&reply;
-    size_t remaining = sizeof(reply);
-    while (remaining != 0) {
-        ssize_t amount = write(descriptor, cursor, remaining);
-        if (amount < 0 && errno == EINTR) continue;
-        if (amount <= 0) return NO;
-        cursor += (size_t)amount;
-        remaining -= (size_t)amount;
-    }
-    return YES;
-}
-
-static uint64_t SteamSemaphoreHash(const char *name) {
-    uint64_t hash = UINT64_C(1469598103934665603);
-    for (const unsigned char *cursor = (const unsigned char *)name;
-         *cursor; cursor++) {
-        hash ^= *cursor;
-        hash *= UINT64_C(1099511628211);
-    }
-    return hash;
-}
-
-static void SteamSemaphoreHostPath(const MacWSSteamSemaphoreEntry *entry,
-                                   char *path, size_t pathSize) {
-    snprintf(path, pathSize,
-             "/var/mnt/rootfs/private/tmp/"
-             ".macws-steam-sem-%016llx-%016llx",
-             (unsigned long long)SteamSemaphoreHash(entry->name),
-             (unsigned long long)entry->generation);
-}
-
-static int CreateSteamSemaphoreState(MacWSSteamSemaphoreEntry *entry,
-                                     uint32_t initialValue) {
-    char path[PATH_MAX] = {0};
-    SteamSemaphoreHostPath(entry, path, sizeof(path));
-    int descriptor = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC,
-                          0600);
-    if (descriptor < 0) return errno;
-    MacWSSteamSemaphoreState state = {
-        .magic = MACWS_STEAM_SEM_STATE_MAGIC,
-        .version = MACWS_STEAM_SEM_STATE_VERSION,
-        .value = initialValue,
-        .revision = 1,
-        .brokerGeneration = entry->generation,
-    };
-    strlcpy(state.name, entry->name, sizeof(state.name));
-    int error = 0;
-    if (fchown(descriptor, 501, 501) != 0 ||
-        fchmod(descriptor, 0600) != 0 ||
-        pwrite(descriptor, &state, sizeof(state), 0) !=
-            (ssize_t)sizeof(state) ||
-        ftruncate(descriptor, sizeof(state)) != 0)
-        error = errno ?: EIO;
-    if (error == 0) entry->stateDescriptor = descriptor;
-    else {
-        close(descriptor);
-        (void)unlink(path);
-    }
-    return error;
-}
-
-static int LockSteamSemaphoreState(MacWSSteamSemaphoreEntry *entry,
-                                   MacWSSteamSemaphoreState *state) {
-    if (!entry || entry->stateDescriptor < 0 || !state) return EINVAL;
-    // A blocking flock waiter in the macOS runtime was runtime-confirmed not
-    // to resume after a cross-runtime unlock. Keep both sides on the same
-    // nonblocking predicate. The lock spans only one fixed-size pread/pwrite.
-    for (uint32_t attempt = 0; attempt < 20000; attempt++) {
-        if (flock(entry->stateDescriptor, LOCK_EX | LOCK_NB) == 0) break;
-        int lockError = errno;
-        if (lockError != EWOULDBLOCK && lockError != EAGAIN &&
-            lockError != EINTR) return lockError;
-        if (attempt == 19999) return ETIMEDOUT;
-        if (attempt < 32) sched_yield();
-        else usleep(250);
-    }
-    ssize_t amount = pread(entry->stateDescriptor, state, sizeof(*state), 0);
-    if (amount != (ssize_t)sizeof(*state) ||
-        state->magic != MACWS_STEAM_SEM_STATE_MAGIC ||
-        state->version != MACWS_STEAM_SEM_STATE_VERSION ||
-        state->brokerGeneration != entry->generation ||
-        strcmp(state->name, entry->name) ||
-        state->waiterCount > MACWS_STEAM_SEM_WAITER_CAPACITY) {
-        (void)flock(entry->stateDescriptor, LOCK_UN);
-        return amount < 0 ? errno : EPROTO;
-    }
-    entry->value = state->value;
-    return 0;
-}
-
-static int StoreAndUnlockSteamSemaphoreState(
-        MacWSSteamSemaphoreEntry *entry,
-        MacWSSteamSemaphoreState *state) {
-    if (!entry || entry->stateDescriptor < 0 || !state) return EINVAL;
-    state->revision++;
-    ssize_t amount = pwrite(
-        entry->stateDescriptor, state, sizeof(*state), 0);
-    int result = amount == (ssize_t)sizeof(*state) ? 0 : (errno ?: EIO);
-    entry->value = state->value;
-    if (flock(entry->stateDescriptor, LOCK_UN) != 0 && result == 0)
-        result = errno ?: EIO;
-    return result;
-}
-
-static void UnlockSteamSemaphoreState(MacWSSteamSemaphoreEntry *entry) {
-    if (entry && entry->stateDescriptor >= 0)
-        (void)flock(entry->stateDescriptor, LOCK_UN);
-}
-
-static uint32_t SteamSemaphoreHostWaiterCount(
-        const MacWSSteamSemaphoreEntry *entry) {
-    if (!entry) return 0;
-    uint64_t count = entry->waiterSocketCount;
-    for (uint32_t index = 0; index < entry->pollingWaiterCount; index++)
-        if (!entry->pollingWaiterGranted[index]) count++;
-    return count > MACWS_STEAM_SEM_WAITER_CAPACITY ?
-        MACWS_STEAM_SEM_WAITER_CAPACITY : (uint32_t)count;
-}
-
-static void UnlinkSteamSemaphoreState(
-        const MacWSSteamSemaphoreEntry *entry) {
-    char path[PATH_MAX] = {0};
-    SteamSemaphoreHostPath(entry, path, sizeof(path));
-    (void)unlink(path);
-}
-
-static void DestroySteamSemaphoreEntry(MacWSSteamSemaphoreEntry *entry) {
-    if (!entry) return;
-    for (uint32_t index = 0; index < entry->waiterCount; index++) {
-        if (MACH_PORT_VALID(entry->waiterPorts[index]))
-            (void)mach_port_deallocate(
-                mach_task_self(), entry->waiterPorts[index]);
-    }
-    for (uint32_t index = 0; index < entry->waiterSocketCount; index++) {
-        int descriptor = entry->waiterSockets[index];
-        (void)WriteSteamSemaphoreWaitReply(
-            descriptor, ECANCELED, entry->generation, entry->value,
-            entry->waiterSocketRequestIDs[index]);
-        close(descriptor);
-    }
-    if (entry->stateDescriptor >= 0) close(entry->stateDescriptor);
-    free(entry);
-}
-
-static void RemoveSteamSemaphoreSocketWaiter(
-        MacWSSteamSemaphoreEntry *entry, uint32_t index) {
-    if (!entry || index >= entry->waiterSocketCount) return;
-    entry->waiterSocketCount--;
-    if (index == entry->waiterSocketCount) return;
-    size_t remaining = entry->waiterSocketCount - index;
-    memmove(&entry->waiterSockets[index],
-            &entry->waiterSockets[index + 1],
-            remaining * sizeof(entry->waiterSockets[0]));
-    memmove(&entry->waiterSocketRequestIDs[index],
-            &entry->waiterSocketRequestIDs[index + 1],
-            remaining * sizeof(entry->waiterSocketRequestIDs[0]));
-    memmove(&entry->waiterSocketIDs[index],
-            &entry->waiterSocketIDs[index + 1],
-            remaining * sizeof(entry->waiterSocketIDs[0]));
-}
-
-static BOOL GrantSteamSemaphoreSocketWaiter(
-        MacWSSteamSemaphoreEntry *entry, BOOL diagnostics) {
-    while (entry && entry->waiterSocketCount != 0) {
-        int descriptor = entry->waiterSockets[0];
-        uint64_t requestID = entry->waiterSocketRequestIDs[0];
-        uint64_t waiter = entry->waiterSocketIDs[0];
-        RemoveSteamSemaphoreSocketWaiter(entry, 0);
-        BOOL delivered = WriteSteamSemaphoreWaitReply(
-            descriptor, 0, entry->generation, entry->value, requestID);
-        close(descriptor);
-        if (!delivered) continue;
-        if (diagnostics)
-            HostLog(@"Steam semaphore EVFILT_READ wake generation=%llu "
-                    "waiter=%llu request=%llu remaining=%u",
-                    entry->generation, waiter, requestID,
-                    entry->waiterSocketCount);
-        return YES;
-    }
-    return NO;
-}
-
-static void ExpireSteamSemaphoreSocketWaiter(uint64_t generation,
-                                             uint64_t requestID,
-                                             BOOL diagnostics) {
-    MacWSSteamSemaphoreEntry *entry =
-        gSteamSemaphoreGenerations[@(generation)].pointerValue;
-    if (!entry) return;
-    for (uint32_t index = 0; index < entry->waiterSocketCount; index++) {
-        if (entry->waiterSocketRequestIDs[index] != requestID) continue;
-        int descriptor = entry->waiterSockets[index];
-        uint64_t waiter = entry->waiterSocketIDs[index];
-        RemoveSteamSemaphoreSocketWaiter(entry, index);
-        MacWSSteamSemaphoreState state = {0};
-        int stateError = LockSteamSemaphoreState(entry, &state);
-        if (stateError == 0) {
-            state.waiterCount = SteamSemaphoreHostWaiterCount(entry);
-            stateError = StoreAndUnlockSteamSemaphoreState(entry, &state);
-        }
-        (void)WriteSteamSemaphoreWaitReply(
-            descriptor, stateError ?: EAGAIN, entry->generation,
-            entry->value, requestID);
-        close(descriptor);
-        if (stateError != 0)
-            HostLog(@"Steam semaphore timeout state update failed "
-                    "generation=%llu request=%llu error=%d",
-                    entry->generation, requestID, stateError);
-        if (diagnostics)
-            HostLog(@"Steam semaphore EVFILT_READ timed out generation=%llu "
-                    "waiter=%llu request=%llu remaining=%u",
-                    entry->generation, waiter, requestID,
-                    entry->waiterSocketCount);
-        return;
-    }
-}
-
-static mach_timebase_info_data_t gSteamSemaphoreTimebase;
-static dispatch_once_t gSteamSemaphoreTimebaseOnce;
-
-typedef struct {
-    uint64_t generation;
-    uint64_t requestID;
-    uint64_t deadline;
-    BOOL diagnostics;
-} MacWSSteamSemaphoreDeadline;
-
-#define MACWS_STEAM_SEM_DEADLINE_CAPACITY 64u
-static pthread_mutex_t gSteamSemaphoreDeadlineLock =
-    PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gSteamSemaphoreDeadlineCondition =
-    PTHREAD_COND_INITIALIZER;
-static MacWSSteamSemaphoreDeadline
-    gSteamSemaphoreDeadlines[MACWS_STEAM_SEM_DEADLINE_CAPACITY];
-static uint32_t gSteamSemaphoreDeadlineHead;
-static uint32_t gSteamSemaphoreDeadlineCount;
-
-static uint64_t SteamSemaphoreDeadlineAfterMicroseconds(
-        uint32_t microseconds) {
-    dispatch_once(&gSteamSemaphoreTimebaseOnce, ^{
-        (void)mach_timebase_info(&gSteamSemaphoreTimebase);
-    });
-    if (gSteamSemaphoreTimebase.numer == 0 ||
-        gSteamSemaphoreTimebase.denom == 0) return 0;
-    uint64_t nanoseconds = (uint64_t)microseconds * UINT64_C(1000);
-    __uint128_t scaled = (__uint128_t)nanoseconds *
-        gSteamSemaphoreTimebase.denom + gSteamSemaphoreTimebase.numer - 1;
-    uint64_t interval = (uint64_t)(scaled / gSteamSemaphoreTimebase.numer);
-    uint64_t now = mach_absolute_time();
-    return UINT64_MAX - now < interval ? UINT64_MAX : now + interval;
-}
-
-static void *SteamSemaphoreDeadlineThread(void *context) {
-    (void)context;
-    int qosResult = pthread_set_qos_class_self_np(
-        QOS_CLASS_USER_INTERACTIVE, 0);
-    // EVFILT_TIMER with NOTE_CRITICAL supplies the measured 10 ms deadline.
-    // Do not request THREAD_TIME_CONSTRAINT_POLICY: the deadline thread sleeps
-    // between sparse diagnostic requests, and the accepted policy did not
-    // improve mach_wait_until wake latency in the on-device probe.
-    HostLog(@"Steam semaphore deadline thread qos-result=%d", qosResult);
-    int timerQueue = kqueue();
-    HostLog(@"Steam semaphore deadline kqueue=%d errno=%d", timerQueue,
-            timerQueue >= 0 ? 0 : errno);
-    for (;;) {
-        pthread_mutex_lock(&gSteamSemaphoreDeadlineLock);
-        while (gSteamSemaphoreDeadlineCount == 0)
-            pthread_cond_wait(&gSteamSemaphoreDeadlineCondition,
-                              &gSteamSemaphoreDeadlineLock);
-        MacWSSteamSemaphoreDeadline item =
-            gSteamSemaphoreDeadlines[gSteamSemaphoreDeadlineHead];
-        gSteamSemaphoreDeadlineHead =
-            (gSteamSemaphoreDeadlineHead + 1) %
-            MACWS_STEAM_SEM_DEADLINE_CAPACITY;
-        gSteamSemaphoreDeadlineCount--;
-        pthread_mutex_unlock(&gSteamSemaphoreDeadlineLock);
-        int timerResult = -1;
-        if (timerQueue >= 0) {
-            struct kevent change = {0}, event = {0};
-            EV_SET(&change, 1, EVFILT_TIMER,
-                   EV_ADD | EV_ENABLE | EV_ONESHOT,
-                   NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL,
-                   (intptr_t)item.deadline, NULL);
-            do {
-                timerResult = kevent(
-                    timerQueue, &change, 1, &event, 1, NULL);
-            } while (timerResult < 0 && errno == EINTR);
-        }
-        if (timerResult != 1)
-            (void)mach_wait_until(item.deadline);
-        if (item.diagnostics) {
-            uint64_t woke = mach_absolute_time();
-            uint64_t lateTicks = woke > item.deadline ?
-                woke - item.deadline : 0;
-            double lateMicroseconds = gSteamSemaphoreTimebase.denom ?
-                (double)lateTicks * gSteamSemaphoreTimebase.numer /
-                    gSteamSemaphoreTimebase.denom / 1000.0 : -1.0;
-            HostLog(@"Steam semaphore deadline woke generation=%llu "
-                    "request=%llu timer-result=%d late-us=%.3f",
-                    item.generation, item.requestID, timerResult,
-                    lateMicroseconds);
-        }
-        dispatch_sync(gSteamSemaphoreQueue, ^{
-            ExpireSteamSemaphoreSocketWaiter(
-                item.generation, item.requestID, item.diagnostics);
-        });
-    }
-    return NULL;
-}
-
-static BOOL StartSteamSemaphoreDeadlineThread(void) {
-    pthread_attr_t attributes;
-    if (pthread_attr_init(&attributes) != 0) return NO;
-    (void)pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    (void)pthread_attr_set_qos_class_np(
-        &attributes, QOS_CLASS_USER_INTERACTIVE, 0);
-    pthread_t thread = NULL;
-    int result = pthread_create(
-        &thread, &attributes, SteamSemaphoreDeadlineThread, NULL);
-    pthread_attr_destroy(&attributes);
-    return result == 0;
-}
-
-static BOOL ScheduleSteamSemaphoreSocketTimeout(uint64_t generation,
-                                                uint64_t requestID,
-                                                uint32_t microseconds,
-                                                BOOL diagnostics) {
-    uint64_t deadline = SteamSemaphoreDeadlineAfterMicroseconds(microseconds);
-    if (deadline == 0) return NO;
-    // Runtime-confirmed by macws_control_probe on this host service:
-    // dispatch_after(10 ms) delivered at 106.530 ms while idle. Use the same
-    // absolute Mach deadline primitive on one permanent QoS-bound thread.
-    // The thread sleeps without polling and at most 64 exact waiters can be
-    // pending, matching the broker's existing bounded waiter storage.
-    pthread_mutex_lock(&gSteamSemaphoreDeadlineLock);
-    if (gSteamSemaphoreDeadlineCount >=
-            MACWS_STEAM_SEM_DEADLINE_CAPACITY) {
-        pthread_mutex_unlock(&gSteamSemaphoreDeadlineLock);
-        return NO;
-    }
-    uint32_t tail = (gSteamSemaphoreDeadlineHead +
-        gSteamSemaphoreDeadlineCount) % MACWS_STEAM_SEM_DEADLINE_CAPACITY;
-    gSteamSemaphoreDeadlines[tail] = (MacWSSteamSemaphoreDeadline){
-        .generation = generation,
-        .requestID = requestID,
-        .deadline = deadline,
-        .diagnostics = diagnostics,
-    };
-    gSteamSemaphoreDeadlineCount++;
-    pthread_cond_signal(&gSteamSemaphoreDeadlineCondition);
-    pthread_mutex_unlock(&gSteamSemaphoreDeadlineLock);
-    return YES;
-}
-
-static BOOL SteamSemaphoreDiagnosticsEnabled(xpc_object_t request) {
-    return getenv("MACWS_STEAM_SEM_DIAGNOSTICS") != NULL ||
-        xpc_dictionary_get_bool(request,
-            MACWS_STEAM_SEM_KEY_DIAGNOSTICS);
-}
-
-static BOOL ReplySteamSemaphore(xpc_object_t request, int error,
-                                uint64_t generation, BOOL created) {
-    xpc_connection_t peer = xpc_dictionary_get_remote_connection(request);
-    xpc_object_t reply = xpc_dictionary_create_reply(request);
-    BOOL diagnostics = SteamSemaphoreDiagnosticsEnabled(request);
-    if (diagnostics)
-        HostLog(@"Steam semaphore reply request=%p peer=%p reply=%p "
-                "error=%d generation=%llu", request, peer, reply, error,
-                generation);
-    if (!peer || !reply) return NO;
-    xpc_dictionary_set_int64(reply, MACWS_STEAM_SEM_KEY_ERROR, error);
-    if (error == 0 && generation != 0) {
-        xpc_dictionary_set_uint64(reply, MACWS_STEAM_SEM_KEY_GENERATION,
-                                  generation);
-        xpc_dictionary_set_bool(reply, MACWS_STEAM_SEM_KEY_CREATED, created);
-    }
-    xpc_connection_send_message(peer, reply);
-    return YES;
-}
-
-static BOOL ReplySteamSemaphoreValue(xpc_object_t request, int error,
-                                     uint64_t generation, uint32_t value) {
-    xpc_connection_t peer = xpc_dictionary_get_remote_connection(request);
-    xpc_object_t reply = xpc_dictionary_create_reply(request);
-    BOOL diagnostics = SteamSemaphoreDiagnosticsEnabled(request);
-    // EAGAIN is the expected zero-value polling result. Logging every such
-    // result changed the system being measured: runtime sampling showed
-    // hostd at 92.8% CPU and thousands of lines per second for one generation,
-    // while another connection remained on its first reply port. Preserve
-    // diagnostics for state transitions and actual errors only.
-    if (diagnostics && error != EAGAIN)
-        HostLog(@"Steam semaphore value reply request=%p peer=%p reply=%p "
-                "error=%d generation=%llu value=%u", request, peer, reply,
-                error, generation, value);
-    if (!peer || !reply) return NO;
-    xpc_dictionary_set_int64(reply, MACWS_STEAM_SEM_KEY_ERROR, error);
-    if (error == 0) {
-        xpc_dictionary_set_uint64(reply, MACWS_STEAM_SEM_KEY_GENERATION,
-                                  generation);
-        xpc_dictionary_set_uint64(reply, MACWS_STEAM_SEM_KEY_VALUE, value);
-    }
-    xpc_connection_send_message(peer, reply);
-    return YES;
-}
-
-static BOOL ReadSteamSemaphoreWaitRequest(
-        int descriptor, MacWSSteamSemaphoreWaitRequest *request) {
-    uint8_t *cursor = (uint8_t *)request;
-    size_t remaining = sizeof(*request);
-    while (remaining != 0) {
-        ssize_t amount = read(descriptor, cursor, remaining);
-        if (amount < 0 && errno == EINTR) continue;
-        if (amount <= 0) return NO;
-        cursor += (size_t)amount;
-        remaining -= (size_t)amount;
-    }
-    return YES;
-}
-
-static void RemoveSteamSemaphorePollingWaiter(
-        MacWSSteamSemaphoreEntry *entry, uint32_t index) {
-    if (!entry || index >= entry->pollingWaiterCount) return;
-    entry->pollingWaiterCount--;
-    if (index == entry->pollingWaiterCount) return;
-    memmove(&entry->pollingWaiters[index],
-            &entry->pollingWaiters[index + 1],
-            (entry->pollingWaiterCount - index) *
-                sizeof(entry->pollingWaiters[0]));
-    memmove(&entry->pollingWaiterGranted[index],
-            &entry->pollingWaiterGranted[index + 1],
-            (entry->pollingWaiterCount - index) *
-                sizeof(entry->pollingWaiterGranted[0]));
-}
-
-static BOOL GrantSteamSemaphorePollingWaiter(
-        MacWSSteamSemaphoreEntry *entry, BOOL diagnostics) {
-    for (uint32_t index = 0; index < entry->pollingWaiterCount;) {
-        if (entry->pollingWaiterGranted[index]) {
-            index++;
-            continue;
-        }
-        uint64_t waiter = entry->pollingWaiters[index];
-        pid_t waiterPID = (pid_t)(waiter >> 32);
-        entry->pollingWaiterGranted[index] = 1;
-        if (waiterPID > 1 && kill(waiterPID, SIGUSR2) == 0) {
-            if (diagnostics)
-                HostLog(@"Steam semaphore FIFO grant generation=%llu "
-                        "waiter=%llu pid=%d signal=%d position=%u waiters=%u",
-                        entry->generation, waiter, waiterPID, SIGUSR2, index,
-                        entry->pollingWaiterCount);
-            return YES;
-        }
-        int signalError = waiterPID <= 1 ? EINVAL : errno;
-        if (diagnostics)
-            HostLog(@"Steam semaphore FIFO signal failed generation=%llu "
-                    "waiter=%llu pid=%d errno=%d",
-                    entry->generation, waiter, waiterPID, signalError);
-        RemoveSteamSemaphorePollingWaiter(entry, index);
-    }
-    return NO;
-}
-
-static void ServeSteamSemaphoreWaitDescriptor(int descriptor) {
-    int enabled = 1;
-    (void)setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE,
-                     &enabled, sizeof(enabled));
-    struct timeval timeout = {.tv_sec = 5, .tv_usec = 0};
-    (void)setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO,
-                     &timeout, sizeof(timeout));
-
-    pid_t peerPID = 0;
-    socklen_t peerPIDSize = sizeof(peerPID);
-    int peerResult = getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERPID,
-                                &peerPID, &peerPIDSize);
-    if (peerResult != 0 || peerPIDSize != sizeof(peerPID) || peerPID <= 1) {
-        int peerError = peerResult == 0 ? EACCES : errno;
-        HostLog(@"Steam semaphore socket peer rejected fd=%d result=%d "
-                "errno=%d size=%u peer=%d", descriptor, peerResult,
-                peerError, peerPIDSize, peerPID);
-        (void)WriteSteamSemaphoreWaitReply(
-            descriptor, peerError, 0, 0, 0);
-        close(descriptor);
-        return;
-    }
-
-    BOOL handledRequest = NO;
-    for (;;) {
-        MacWSSteamSemaphoreWaitRequest request = {0};
-        BOOL readRequest = ReadSteamSemaphoreWaitRequest(
-            descriptor, &request);
-        if (!readRequest && handledRequest) {
-            // A legacy one-request client closes immediately after its reply;
-            // EOF is normal during a rolling hostd/libmachook deployment.
-            close(descriptor);
-            return;
-        }
-        BOOL validRequest = readRequest &&
-            request.magic == MACWS_STEAM_SEM_WAIT_MAGIC &&
-            request.version == MACWS_STEAM_SEM_VERSION &&
-            request.generation != 0 && !(request.reserved &
-                ~MACWS_STEAM_SEM_SOCKET_FLAG_DIAGNOSTICS) &&
-            request.reserved2 == 0 &&
-            request.requestID != 0 &&
-            (pid_t)(request.waiter >> 32) == peerPID &&
-            request.operation >= MACWS_STEAM_SEM_SOCKET_WAIT_POLL &&
-            request.operation <= MACWS_STEAM_SEM_SOCKET_WAIT_TIMED &&
-            ((request.operation == MACWS_STEAM_SEM_SOCKET_WAIT_TIMED &&
-              request.timeoutMicroseconds == 10000) ||
-             (request.operation != MACWS_STEAM_SEM_SOCKET_WAIT_TIMED &&
-              request.timeoutMicroseconds == 0));
-        if (!validRequest) {
-            int readError = readRequest ? 0 : errno;
-            HostLog(@"Steam semaphore socket request rejected fd=%d read=%d "
-                    "errno=%d peer=%d magic=%#x version=%u op=%u flags=%#x "
-                    "generation=%llu waiter=%llu waiter_pid=%d request=%llu",
-                    descriptor, readRequest, readError, peerPID, request.magic,
-                    request.version, request.operation, request.reserved,
-                    request.generation, request.waiter,
-                    (pid_t)(request.waiter >> 32), request.requestID);
-            (void)WriteSteamSemaphoreWaitReply(
-                descriptor, EPROTO, request.generation, 0,
-                request.requestID);
-            close(descriptor);
-            return;
-        }
-        if (!handledRequest) {
-            // The first request remains bounded against a peer that connects
-            // but sends no envelope. A validated Steam client may retain this
-            // channel for its thread lifetime, eliminating one connect,
-            // accept, dispatch allocation and close for every 10 ms poll.
-            struct timeval persistentTimeout = {0};
-            (void)setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO,
-                             &persistentTimeout,
-                             sizeof(persistentTimeout));
-            handledRequest = YES;
-        }
-
-        __block BOOL descriptorRetainedByWaiter = NO;
-        __block BOOL connectionFailed = NO;
-        dispatch_sync(gSteamSemaphoreQueue, ^{
-        BOOL diagnostics = (request.reserved &
-            MACWS_STEAM_SEM_SOCKET_FLAG_DIAGNOSTICS) != 0;
-        if (diagnostics && request.operation !=
-                MACWS_STEAM_SEM_SOCKET_GETVALUE)
-            HostLog(@"Steam semaphore socket request id=%llu op=%u "
-                    "generation=%llu waiter=%llu peer=%d",
-                    request.requestID, request.operation,
-                    request.generation, request.waiter, peerPID);
-        MacWSSteamSemaphoreEntry *entry =
-            gSteamSemaphoreGenerations[@(request.generation)].pointerValue;
-        if (!entry || entry->references == 0) {
-            if (!WriteSteamSemaphoreWaitReply(
-                    descriptor, EINVAL, request.generation, 0,
-                    request.requestID))
-                connectionFailed = YES;
-            return;
-        }
-        int replyError = 0;
-        uint32_t replyValue = entry->value;
-        MacWSSteamSemaphoreState state = {0};
-        int stateError = LockSteamSemaphoreState(entry, &state);
-        BOOL stateDirty = NO;
-        if (stateError != 0) {
-            replyError = stateError;
-        } else if (request.operation ==
-                       MACWS_STEAM_SEM_SOCKET_WAIT_BLOCK ||
-                   request.operation ==
-                       MACWS_STEAM_SEM_SOCKET_WAIT_TIMED) {
-            if (state.value != 0) {
-                state.value--;
-                stateDirty = YES;
-            } else if (entry->waiterSocketCount >=
-                       sizeof(entry->waiterSockets) /
-                           sizeof(entry->waiterSockets[0])) {
-                replyError = ENOSPC;
-            } else {
-                uint32_t index = entry->waiterSocketCount++;
-                entry->waiterSockets[index] = descriptor;
-                entry->waiterSocketRequestIDs[index] = request.requestID;
-                entry->waiterSocketIDs[index] = request.waiter;
-                state.waiterCount = SteamSemaphoreHostWaiterCount(entry);
-                stateDirty = YES;
-                descriptorRetainedByWaiter = YES;
-                if (diagnostics)
-                    HostLog(@"Steam semaphore EVFILT_READ enqueue "
-                            "generation=%llu waiter=%llu request=%llu "
-                            "position=%u waiters=%u",
-                            entry->generation, request.waiter,
-                            request.requestID, index,
-                            entry->waiterSocketCount);
-            }
-        } else if (request.operation ==
-                   MACWS_STEAM_SEM_SOCKET_WAIT_POLL) {
-            if (request.waiter == 0) {
-                replyError = EINVAL;
-            } else {
-                uint32_t index = 0;
-                for (; index < entry->pollingWaiterCount; index++) {
-                    if (entry->pollingWaiters[index] == request.waiter) break;
-                }
-                if (index == entry->pollingWaiterCount) {
-                    if (index >= sizeof(entry->pollingWaiters) /
-                                     sizeof(entry->pollingWaiters[0])) {
-                        replyError = ENOSPC;
-                    } else {
-                        entry->pollingWaiters[index] = request.waiter;
-                        entry->pollingWaiterGranted[index] = 0;
-                        entry->pollingWaiterCount++;
-                        if (state.value != 0) {
-                            state.value--;
-                            entry->pollingWaiterGranted[index] = 1;
-                        }
-                        state.waiterCount =
-                            SteamSemaphoreHostWaiterCount(entry);
-                        stateDirty = YES;
-                        if (diagnostics)
-                            HostLog(@"Steam semaphore socket FIFO enqueue "
-                                    "generation=%llu waiter=%llu granted=%u "
-                                    "position=%u waiters=%u",
-                                    entry->generation, request.waiter,
-                                    entry->pollingWaiterGranted[index], index,
-                                    entry->pollingWaiterCount);
-                    }
-                }
-                if (replyError == 0)
-                    replyValue = entry->pollingWaiterGranted[index] ? 1 : 0;
-            }
-        } else if (request.operation ==
-                   MACWS_STEAM_SEM_SOCKET_TRYWAIT) {
-            BOOL consumedGrant = NO;
-            if (request.waiter != 0) {
-                for (uint32_t index = 0;
-                     index < entry->pollingWaiterCount; index++) {
-                    if (entry->pollingWaiters[index] != request.waiter ||
-                        !entry->pollingWaiterGranted[index]) continue;
-                    RemoveSteamSemaphorePollingWaiter(entry, index);
-                    state.waiterCount =
-                        SteamSemaphoreHostWaiterCount(entry);
-                    consumedGrant = YES;
-                    stateDirty = YES;
-                    break;
-                }
-            }
-            if (!consumedGrant) {
-                if (state.value == 0) replyError = EAGAIN;
-                else {
-                    state.value--;
-                    stateDirty = YES;
-                }
-            }
-        } else if (request.operation == MACWS_STEAM_SEM_SOCKET_POST) {
-            if (GrantSteamSemaphoreSocketWaiter(entry, diagnostics) ||
-                GrantSteamSemaphorePollingWaiter(entry, diagnostics)) {
-                state.waiterCount = SteamSemaphoreHostWaiterCount(entry);
-                stateDirty = YES;
-            } else if (state.value == MACWS_STEAM_SEM_VALUE_MAX) {
-                replyError = EOVERFLOW;
-            } else {
-                state.value++;
-                stateDirty = YES;
-            }
-        }
-
-        if (stateError == 0) {
-            replyValue = state.value;
-            int storeError = stateDirty ?
-                StoreAndUnlockSteamSemaphoreState(entry, &state) : 0;
-            if (!stateDirty) UnlockSteamSemaphoreState(entry);
-            if (storeError != 0) {
-                replyError = storeError;
-                if (descriptorRetainedByWaiter) {
-                    for (uint32_t index = 0;
-                         index < entry->waiterSocketCount; index++) {
-                        if (entry->waiterSocketRequestIDs[index] !=
-                                request.requestID) continue;
-                        RemoveSteamSemaphoreSocketWaiter(entry, index);
-                        break;
-                    }
-                    descriptorRetainedByWaiter = NO;
-                }
-            }
-        }
-
-        if (descriptorRetainedByWaiter) {
-            if (request.operation == MACWS_STEAM_SEM_SOCKET_WAIT_TIMED &&
-                !ScheduleSteamSemaphoreSocketTimeout(
-                    request.generation, request.requestID,
-                    request.timeoutMicroseconds, diagnostics)) {
-                ExpireSteamSemaphoreSocketWaiter(
-                    request.generation, request.requestID, diagnostics);
-            }
-            return;
-        }
-
-        if (diagnostics && request.operation !=
-                MACWS_STEAM_SEM_SOCKET_GETVALUE &&
-            (replyError != EAGAIN || replyValue != 0))
-            HostLog(@"Steam semaphore socket reply id=%llu op=%u "
-                    "generation=%llu waiter=%llu error=%d value=%u",
-                    request.requestID, request.operation,
-                    request.generation, request.waiter, replyError,
-                    replyValue);
-        if (!WriteSteamSemaphoreWaitReply(
-                descriptor, replyError, entry->generation, replyValue,
-                request.requestID))
-            connectionFailed = YES;
-        });
-        if (descriptorRetainedByWaiter) return;
-        if (connectionFailed) {
-            close(descriptor);
-            return;
-        }
-    }
-}
-
-static BOOL StartSteamSemaphoreWaitListener(void) {
-    char path[sizeof(((struct sockaddr_un *)0)->sun_path)] = {0};
-    int length = snprintf(path, sizeof(path), "%s%s", kRootFS,
-                          MACWS_STEAM_SEM_WAIT_SOCKET_PATH);
-    if (length <= 0 || (size_t)length >= sizeof(path)) {
-        errno = ENAMETOOLONG;
-        return NO;
-    }
-    (void)unlink(path);
-    int descriptor = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (descriptor < 0) return NO;
-    int enabled = 1;
-    (void)setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE,
-                     &enabled, sizeof(enabled));
-
-    struct sockaddr_un address = {0};
-    address.sun_family = AF_UNIX;
-    strlcpy(address.sun_path, path, sizeof(address.sun_path));
-    struct passwd *mobileAccount = getpwnam("mobile");
-    uid_t clientUID = mobileAccount ? mobileAccount->pw_uid : 501;
-    gid_t clientGID = mobileAccount ? mobileAccount->pw_gid : 501;
-    if (bind(descriptor, (const struct sockaddr *)&address,
-             sizeof(address)) != 0 ||
-        chown(path, clientUID, clientGID) != 0 ||
-        chmod(path, 0600) != 0 || listen(descriptor, 64) != 0) {
-        int savedError = errno;
-        close(descriptor);
-        (void)unlink(path);
-        errno = savedError;
-        return NO;
-    }
-    int flags = fcntl(descriptor, F_GETFL, 0);
-    if (flags < 0 || fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) != 0) {
-        int savedError = errno;
-        close(descriptor);
-        (void)unlink(path);
-        errno = savedError;
-        return NO;
-    }
-
-    gSteamSemaphoreWaitListenerDescriptor = descriptor;
-    dispatch_queue_t listenerQueue = dispatch_queue_create(
-        "com.macwsguide.hostd.steam-semaphore-wait-listener",
-        DISPATCH_QUEUE_SERIAL);
-    gSteamSemaphoreWaitListener = dispatch_source_create(
-        DISPATCH_SOURCE_TYPE_READ, (uintptr_t)descriptor, 0, listenerQueue);
-    dispatch_source_set_event_handler(gSteamSemaphoreWaitListener, ^{
-        for (;;) {
-            int client = accept(descriptor, NULL, NULL);
-            if (client < 0) {
-                if (errno == EINTR) continue;
-                if (errno != EAGAIN && errno != EWOULDBLOCK)
-                    HostLog(@"Steam semaphore wait accept failed errno=%d",
-                            errno);
-                break;
-            }
-            // Runtime-confirmed on the real iPad: accepted descriptors inherit
-            // O_NONBLOCK from this listener.  Before the client's first bytes
-            // arrived, ReadSteamSemaphoreWaitRequest returned EAGAIN and the
-            // server emitted an empty EPROTO envelope; Steam then reported
-            // `Locked the ceiling, couldn't release the floor` for /MTX/.
-            // Requests are fixed-size and SO_RCVTIMEO bounds a stalled peer,
-            // so restore blocking mode on the connected descriptor before
-            // reading the request.
-            int clientFlags = fcntl(client, F_GETFL, 0);
-            if (clientFlags < 0 ||
-                fcntl(client, F_SETFL, clientFlags & ~O_NONBLOCK) != 0) {
-                int savedError = errno ?: EIO;
-                HostLog(@"Steam semaphore accepted socket mode failed "
-                        "fd=%d errno=%d", client, savedError);
-                close(client);
-                continue;
-            }
-            // A validated client keeps one channel per calling thread. Do not
-            // block the serial accept queue while that channel waits for its
-            // next request. Counter mutation and reply ordering remain
-            // serialized by gSteamSemaphoreQueue inside the worker.
-            dispatch_async(dispatch_get_global_queue(
-                QOS_CLASS_USER_INITIATED, 0), ^{
-                    ServeSteamSemaphoreWaitDescriptor(client);
-                });
-        }
-    });
-    dispatch_source_set_cancel_handler(gSteamSemaphoreWaitListener, ^{
-        close(descriptor);
-    });
-    dispatch_resume(gSteamSemaphoreWaitListener);
-    HostLog(@"Steam semaphore wait listener published path=%s protocol=%u",
-            path, MACWS_STEAM_SEM_VERSION);
-    return YES;
-}
-
-static void ServeSteamSemaphoreRequest(xpc_object_t request,
-                                       const char *operation) {
-    // Keep this protocol independent of the GUI control queue. Steam's WebUI
-    // handshakes can wait while another application launch is in progress;
-    // applying the hostd "busy" gate here would deadlock an unrelated client.
-    BOOL resetOperation = !strcmp(operation, MACWS_STEAM_SEM_OP_RESET);
-    BOOL openOperation = !strcmp(operation, MACWS_STEAM_SEM_OP_OPEN);
-    BOOL recreateOperation =
-        !strcmp(operation, MACWS_STEAM_SEM_OP_RECREATE);
-    BOOL unlinkOperation = !strcmp(operation, MACWS_STEAM_SEM_OP_UNLINK);
-    BOOL delayOperation = !strcmp(operation, MACWS_STEAM_SEM_OP_DELAY);
-    BOOL tryWaitOperation =
-        !strcmp(operation, MACWS_STEAM_SEM_OP_TRYWAIT);
-    BOOL waitPollOperation =
-        !strcmp(operation, MACWS_STEAM_SEM_OP_WAIT_POLL);
-    BOOL postOperation = !strcmp(operation, MACWS_STEAM_SEM_OP_POST);
-    BOOL getValueOperation =
-        !strcmp(operation, MACWS_STEAM_SEM_OP_GETVALUE);
-    BOOL registerWaitOperation =
-        !strcmp(operation, MACWS_STEAM_SEM_OP_REGISTER_WAIT);
-    BOOL notifyOperation = !strcmp(operation, MACWS_STEAM_SEM_OP_NOTIFY);
-
-    if (delayOperation) {
-        uint64_t microseconds = xpc_dictionary_get_uint64(
-            request, MACWS_STEAM_SEM_KEY_VALUE);
-        // Runtime LLDB on the real Steam Helper showed that
-        // macOS-originated nanosleep, kevent timers and thread_switch waits
-        // never expire on this iOS kernel. A first host-side implementation
-        // called usleep, but that blocked the broker itself in
-        // __semwait_signal. Let iOS-native libdispatch own the deadline.
-        //
-        // This operation deliberately bypasses gSteamSemaphoreQueue. CEF can
-        // issue a deadline while steam_osx is publishing a large batch of
-        // logical names; deadline delivery must not depend on draining that
-        // unrelated namespace traffic first.
-        if (microseconds == 0 || microseconds > 100000) {
-            ReplySteamSemaphore(request, EINVAL, 0, NO);
-            return;
-        }
-        dispatch_after(dispatch_time(
-            DISPATCH_TIME_NOW,
-            (int64_t)(microseconds * NSEC_PER_USEC)),
-            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                ReplySteamSemaphore(request, 0, 0, NO);
-            });
-        return;
-    }
-
-    dispatch_async(gSteamSemaphoreQueue, ^{
-        if (resetOperation) {
-            const char *epoch = xpc_dictionary_get_string(
-                request, MACWS_STEAM_SEM_KEY_EPOCH);
-            if (!epoch || epoch[0] == '\0' || strnlen(epoch, 128) >= 128) {
-                ReplySteamSemaphore(request, EINVAL, 0, NO);
-                return;
-            }
-            NSString *requestedEpoch = @(epoch);
-            if ([gSteamSemaphoreEpoch isEqualToString:requestedEpoch]) {
-                ReplySteamSemaphore(request, 0, 0, NO);
-                return;
-            }
-            NSArray<NSValue *> *entries =
-                gSteamSemaphoreGenerations.allValues.copy;
-            [gSteamSemaphoreNames removeAllObjects];
-            [gSteamSemaphoreGenerations removeAllObjects];
-            [gSteamSemaphoreUnlinkReceipts removeAllObjects];
-            for (NSValue *value in entries) {
-                MacWSSteamSemaphoreEntry *entry = value.pointerValue;
-                UnlinkSteamSemaphoreState(entry);
-                DestroySteamSemaphoreEntry(entry);
-            }
-            gSteamSemaphoreEpoch = requestedEpoch;
-            HostLog(@"Steam semaphore namespace reset epoch=%@ count=%lu",
-                    requestedEpoch, (unsigned long)entries.count);
-            ReplySteamSemaphore(request, 0, 0, NO);
-            return;
-        }
-
-        const char *name = xpc_dictionary_get_string(
-            request, MACWS_STEAM_SEM_KEY_NAME);
-        if (openOperation || recreateOperation) {
-            if (!IsSteamSemaphoreName(name)) {
-                ReplySteamSemaphore(request, EINVAL, 0, NO);
-                return;
-            }
-            BOOL created = NO;
-            int flags = (int)xpc_dictionary_get_int64(
-                request, MACWS_STEAM_SEM_KEY_FLAGS);
-            uint64_t initialValue = xpc_dictionary_get_uint64(
-                request, MACWS_STEAM_SEM_KEY_VALUE);
-            NSString *key = @(name);
-            MacWSSteamSemaphoreEntry *entry =
-                gSteamSemaphoreNames[key].pointerValue;
-            if (recreateOperation) {
-                uint64_t receipt = xpc_dictionary_get_uint64(
-                    request, MACWS_STEAM_SEM_KEY_GENERATION);
-                NSNumber *expected = gSteamSemaphoreUnlinkReceipts[key];
-                if (!(flags & O_CREAT) || !(flags & O_EXCL) || receipt == 0 ||
-                    !expected || expected.unsignedLongLongValue != receipt) {
-                    ReplySteamSemaphore(request, ESTALE, 0, NO);
-                    return;
-                }
-                [gSteamSemaphoreUnlinkReceipts removeObjectForKey:key];
-                uint64_t replacedGeneration = 0;
-                if (entry) {
-                    replacedGeneration = entry->generation;
-                    [gSteamSemaphoreNames removeObjectForKey:key];
-                    entry->unlinked = YES;
-                    UnlinkSteamSemaphoreState(entry);
-                    if (entry->references == 0) {
-                        [gSteamSemaphoreGenerations
-                            removeObjectForKey:@(entry->generation)];
-                        DestroySteamSemaphoreEntry(entry);
-                    }
-                    entry = NULL;
-                }
-                if (SteamSemaphoreDiagnosticsEnabled(request))
-                    HostLog(@"Steam semaphore atomic recreate name=%s "
-                            "receipt=%llu replaced-generation=%llu",
-                            name, receipt, replacedGeneration);
-            }
-            if (entry && (flags & O_CREAT) && (flags & O_EXCL)) {
-                if (SteamSemaphoreDiagnosticsEnabled(request))
-                    HostLog(@"Steam semaphore open EEXIST name=%s "
-                            "flags=%#x initial=%llu generation=%llu "
-                            "references=%u unlinked=%d",
-                            name, flags, initialValue, entry->generation,
-                            entry->references, entry->unlinked);
-                ReplySteamSemaphore(request, EEXIST, 0, NO);
-                return;
-            }
-            if (!entry && !(flags & O_CREAT)) {
-                if (SteamSemaphoreDiagnosticsEnabled(request))
-                    HostLog(@"Steam semaphore open ENOENT name=%s "
-                            "flags=%#x initial=%llu",
-                            name, flags, initialValue);
-                ReplySteamSemaphore(request, ENOENT, 0, NO);
-                return;
-            }
-            if (!entry) {
-                if (initialValue > INT32_MAX) {
-                    ReplySteamSemaphore(request, EINVAL, 0, NO);
-                    return;
-                }
-                entry = calloc(1, sizeof(*entry));
-                if (!entry) {
-                    ReplySteamSemaphore(request, ENOMEM, 0, NO);
-                    return;
-                }
-                entry->stateDescriptor = -1;
-                entry->generation = ++gSteamSemaphoreNextGeneration;
-                entry->value = (uint32_t)initialValue;
-                strlcpy(entry->name, name, sizeof(entry->name));
-                int createError = CreateSteamSemaphoreState(
-                    entry, (uint32_t)initialValue);
-                if (createError != 0) {
-                    DestroySteamSemaphoreEntry(entry);
-                    ReplySteamSemaphore(request, createError, 0, NO);
-                    return;
-                }
-                NSValue *value = [NSValue valueWithPointer:entry];
-                gSteamSemaphoreNames[key] = value;
-                gSteamSemaphoreGenerations[@(entry->generation)] = value;
-                created = YES;
-            }
-            if (entry->references == UINT32_MAX) {
-                ReplySteamSemaphore(request, EMFILE, 0, NO);
-                return;
-            }
-            entry->references++;
-            ReplySteamSemaphore(request, 0, entry->generation, created);
-            return;
-        }
-
-        if (unlinkOperation) {
-            if (!IsSteamSemaphoreName(name)) {
-                ReplySteamSemaphore(request, EINVAL, 0, NO);
-                return;
-            }
-            NSString *key = @(name);
-            MacWSSteamSemaphoreEntry *entry =
-                gSteamSemaphoreNames[key].pointerValue;
-            if (!entry) {
-                ReplySteamSemaphore(request, ENOENT, 0, NO);
-                return;
-            }
-            [gSteamSemaphoreNames removeObjectForKey:key];
-            entry->unlinked = YES;
-            uint64_t generation = entry->generation;
-            gSteamSemaphoreUnlinkReceipts[key] = @(generation);
-            UnlinkSteamSemaphoreState(entry);
-            if (entry->references == 0) {
-                [gSteamSemaphoreGenerations
-                    removeObjectForKey:@(entry->generation)];
-                DestroySteamSemaphoreEntry(entry);
-            }
-            ReplySteamSemaphore(request, 0, generation, NO);
-            return;
-        }
-
-        uint64_t generation = xpc_dictionary_get_uint64(
-            request, MACWS_STEAM_SEM_KEY_GENERATION);
-        MacWSSteamSemaphoreEntry *entry =
-            gSteamSemaphoreGenerations[@(generation)].pointerValue;
-        if (!entry || entry->references == 0) {
-            ReplySteamSemaphore(request, EINVAL, 0, NO);
-            return;
-        }
-
-        uint64_t waiter = xpc_dictionary_get_uint64(
-            request, MACWS_STEAM_SEM_KEY_WAITER);
-
-        // Legacy XPC high-frequency adapter retained only for protocol
-        // diagnostics. Protocol v23 clients mutate the authoritative state
-        // vnode directly for uncontended value operations and use the stream
-        // listener only for real waiters. Keep these diagnostic operations on
-        // that same locked state transaction: entry->value is a reply/log
-        // mirror, never an independent counter.
-        if (tryWaitOperation) {
-            MacWSSteamSemaphoreState state = {0};
-            int stateError = LockSteamSemaphoreState(entry, &state);
-            if (stateError != 0) {
-                ReplySteamSemaphoreValue(
-                    request, stateError, generation, entry->value);
-                return;
-            }
-            if (waiter != 0) {
-                for (uint32_t index = 0;
-                     index < entry->pollingWaiterCount; index++) {
-                    if (entry->pollingWaiters[index] != waiter ||
-                        !entry->pollingWaiterGranted[index]) continue;
-                    RemoveSteamSemaphorePollingWaiter(entry, index);
-                    state.waiterCount =
-                        SteamSemaphoreHostWaiterCount(entry);
-                    stateError = StoreAndUnlockSteamSemaphoreState(
-                        entry, &state);
-                    ReplySteamSemaphoreValue(
-                        request, stateError, generation, state.value);
-                    return;
-                }
-            }
-            if (state.value == 0) {
-                // A synchronous client cannot enqueue its next poll until it
-                // receives this reply. Yield once before replying so the XPC
-                // listener can enqueue work from another Steam process or
-                // generation; this is a fairness boundary, not a fabricated
-                // timeout or semaphore token.
-                UnlockSteamSemaphoreState(entry);
-                sched_yield();
-                ReplySteamSemaphoreValue(request, EAGAIN, generation, 0);
-                return;
-            }
-            state.value--;
-            stateError = StoreAndUnlockSteamSemaphoreState(entry, &state);
-            ReplySteamSemaphoreValue(
-                request, stateError, generation, state.value);
-            return;
-        }
-
-        if (postOperation) {
-            MacWSSteamSemaphoreState state = {0};
-            int stateError = LockSteamSemaphoreState(entry, &state);
-            if (stateError != 0) {
-                ReplySteamSemaphoreValue(
-                    request, stateError, generation, entry->value);
-                return;
-            }
-            BOOL diagnostics = SteamSemaphoreDiagnosticsEnabled(request);
-            if (GrantSteamSemaphoreSocketWaiter(entry, diagnostics) ||
-                GrantSteamSemaphorePollingWaiter(entry, diagnostics)) {
-                state.waiterCount = SteamSemaphoreHostWaiterCount(entry);
-                stateError = StoreAndUnlockSteamSemaphoreState(entry, &state);
-                ReplySteamSemaphoreValue(
-                    request, stateError, generation, state.value);
-                return;
-            }
-            if (state.value == MACWS_STEAM_SEM_VALUE_MAX) {
-                UnlockSteamSemaphoreState(entry);
-                ReplySteamSemaphoreValue(request, EOVERFLOW, generation,
-                                         state.value);
-                return;
-            }
-            state.value++;
-            stateError = StoreAndUnlockSteamSemaphoreState(entry, &state);
-            ReplySteamSemaphoreValue(
-                request, stateError, generation, state.value);
-            return;
-        }
-
-        if (getValueOperation) {
-            MacWSSteamSemaphoreState state = {0};
-            int stateError = LockSteamSemaphoreState(entry, &state);
-            if (stateError == 0) UnlockSteamSemaphoreState(entry);
-            ReplySteamSemaphoreValue(
-                request, stateError, generation,
-                stateError == 0 ? state.value : entry->value);
-            return;
-        }
-
-        if (waitPollOperation) {
-            if (waiter == 0) {
-                ReplySteamSemaphoreValue(request, EINVAL, generation, 0);
-                return;
-            }
-            MacWSSteamSemaphoreState state = {0};
-            int stateError = LockSteamSemaphoreState(entry, &state);
-            if (stateError != 0) {
-                ReplySteamSemaphoreValue(
-                    request, stateError, generation, entry->value);
-                return;
-            }
-            for (uint32_t index = 0;
-                 index < entry->pollingWaiterCount; index++) {
-                if (entry->pollingWaiters[index] != waiter) continue;
-                UnlockSteamSemaphoreState(entry);
-                ReplySteamSemaphoreValue(
-                    request, 0, generation,
-                    entry->pollingWaiterGranted[index] ? 1 : 0);
-                return;
-            }
-            if (entry->pollingWaiterCount >=
-                sizeof(entry->pollingWaiters) /
-                    sizeof(entry->pollingWaiters[0])) {
-                UnlockSteamSemaphoreState(entry);
-                ReplySteamSemaphoreValue(request, ENOSPC, generation, 0);
-                return;
-            }
-            uint32_t index = entry->pollingWaiterCount++;
-            entry->pollingWaiters[index] = waiter;
-            if (state.value != 0) {
-                state.value--;
-                entry->pollingWaiterGranted[index] = 1;
-            }
-            state.waiterCount = SteamSemaphoreHostWaiterCount(entry);
-            stateError = StoreAndUnlockSteamSemaphoreState(entry, &state);
-            if (SteamSemaphoreDiagnosticsEnabled(request))
-                HostLog(@"Steam semaphore FIFO enqueue generation=%llu "
-                        "waiter=%llu granted=%u position=%u waiters=%u",
-                        generation, waiter,
-                        entry->pollingWaiterGranted[index], index,
-                        entry->pollingWaiterCount);
-            ReplySteamSemaphoreValue(
-                request, stateError, generation,
-                entry->pollingWaiterGranted[index] ? 1 : 0);
-            return;
-        }
-
-        if (registerWaitOperation) {
-            mach_port_t port = xpc_dictionary_copy_mach_send(
-                request, MACWS_STEAM_SEM_KEY_WAIT_PORT);
-            if (!MACH_PORT_VALID(port)) {
-                ReplySteamSemaphore(request, EINVAL, 0, NO);
-                return;
-            }
-            BOOL duplicate = NO;
-            for (uint32_t index = 0; index < entry->waiterCount; index++) {
-                if (entry->waiterPorts[index] == port) {
-                    duplicate = YES;
-                    break;
-                }
-            }
-            if (duplicate) {
-                (void)mach_port_deallocate(mach_task_self(), port);
-            } else if (entry->waiterCount >=
-                       sizeof(entry->waiterPorts) /
-                           sizeof(entry->waiterPorts[0])) {
-                (void)mach_port_deallocate(mach_task_self(), port);
-                ReplySteamSemaphore(request, ENOSPC, 0, NO);
-                return;
-            } else {
-                entry->waiterPorts[entry->waiterCount++] = port;
-            }
-            if (SteamSemaphoreDiagnosticsEnabled(request))
-                HostLog(@"Steam semaphore registered wake port "
-                        "generation=%llu port=%u waiters=%u",
-                        generation, port, entry->waiterCount);
-            ReplySteamSemaphore(request, 0, generation, NO);
-            return;
-        }
-
-        if (notifyOperation) {
-            mach_msg_header_t message = {0};
-            message.msgh_bits = MACH_MSGH_BITS(
-                MACH_MSG_TYPE_COPY_SEND, 0);
-            message.msgh_size = sizeof(message);
-            message.msgh_id = 0x4d5753;
-            uint32_t output = 0;
-            for (uint32_t index = 0; index < entry->waiterCount; index++) {
-                mach_port_t port = entry->waiterPorts[index];
-                message.msgh_remote_port = port;
-                mach_msg_return_t sendResult = mach_msg(
-                    &message, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
-                    sizeof(message), 0, MACH_PORT_NULL, 0,
-                    MACH_PORT_NULL);
-                if (sendResult == MACH_SEND_INVALID_DEST) {
-                    // The failed mach_msg has already disposed the invalid
-                    // destination name.  Deallocating that numeric name a
-                    // second time is not a harmless KERN_INVALID_NAME on this
-                    // iOS kernel: the task has a Mach-port guard and is killed
-                    // with EXC_GUARD/INVALID_NAME.  Runtime witness from the
-                    // production Steam bootstrap (2026-08-14):
-                    //
-                    //   macwshostd[98055] SIGKILL
-                    //   GUARD_TYPE_MACH_PORT INVALID_NAME on mach port 35075
-                    //
-                    // Removing the dead destination from the waiter table is
-                    // the complete ownership transition after this send
-                    // result; there is no remaining right to release.
-                    continue;
-                }
-                entry->waiterPorts[output++] = port;
-            }
-            entry->waiterCount = output;
-            if (SteamSemaphoreDiagnosticsEnabled(request))
-                HostLog(@"Steam semaphore notify generation=%llu "
-                        "waiters=%u", generation, output);
-            return;
-        }
-
-        entry->references--;
-        if (entry->unlinked && entry->references == 0) {
-            [gSteamSemaphoreGenerations removeObjectForKey:@(generation)];
-            DestroySteamSemaphoreEntry(entry);
-        }
-        ReplySteamSemaphore(request, 0, 0, NO);
-    });
+    return MacWSDeliverDocuments(request, &services, targetPIDOut, message);
 }
 
 // UE4's Metal backend streams complete legacy MTLB archives rather than MSL.
@@ -6205,7 +4836,7 @@ static int RunMetalCompatCommand(const char *const argv[],
     return 126;
 }
 
-static pid_t MetalCompatPeerPID(xpc_object_t request) {
+static pid_t ControlRequestPeerPID(xpc_object_t request) {
     xpc_connection_t peer = xpc_dictionary_get_remote_connection(request);
     if (!peer) return 0;
     typedef pid_t (*ConnectionGetPID)(xpc_connection_t);
@@ -6315,6 +4946,10 @@ static BOOL CopyProviderFileForHost(NSString *sourcePath,
 
     uint64_t total = 0;
     BOOL copied = MacWSCopyStableRegularFile(sourceFD, destinationFD, &total) == 0;
+    // The root staging fallback creates the same private copy that Host
+    // would have created as mobile. Transfer only our newly created file,
+    // via its descriptor, after the source and destination hashes agree.
+    if (copied && fchown(destinationFD, 501, 501) != 0) copied = NO;
     int savedErrno = copied ? 0 : errno;
     if (close(destinationFD) != 0 && copied) {
         copied = NO;
@@ -6333,7 +4968,7 @@ static BOOL CopyProviderFileForHost(NSString *sourcePath,
 }
 
 static void ServeProviderFileRequest(xpc_object_t request) {
-    pid_t peerPID = MetalCompatPeerPID(request);
+    pid_t peerPID = ControlRequestPeerPID(request);
     NSString *peerPath = RootExecutablePathForPID(peerPID);
     if (peerPID <= 1 || ![peerPath isEqualToString:@(kMacWSHostExecutable)]) {
         ReplyResult(request, NO, @"调用者不是 MacWSHost", nil);
@@ -6497,7 +5132,7 @@ static NSData *ConvertAndCacheMetalLibrary(NSData *source,
 }
 
 static void ServeMetalLibraryRetargetRequest(xpc_object_t request) {
-    pid_t peerPID = MetalCompatPeerPID(request);
+    pid_t peerPID = ControlRequestPeerPID(request);
     NSString *peerPath = RootExecutablePathForPID(peerPID);
     struct stat probeStatus = {0};
     BOOL productionPeer =
@@ -6565,6 +5200,120 @@ static void ServeMetalLibraryRetargetRequest(xpc_object_t request) {
     });
 }
 
+static void ServeHostGPURecoveryRequest(xpc_object_t request) {
+    pid_t peerPID = ControlRequestPeerPID(request);
+    const char *domain = xpc_dictionary_get_string(request, "error_domain");
+    // MTLCommandBufferErrorAccessRevoked is 4 on iPadOS 16. A new Host
+    // process is required after the kernel rejects all of its submissions.
+    if (peerPID <= 1 ||
+        ![RootExecutablePathForPID(peerPID) isEqualToString:@(kMacWSHostExecutable)] ||
+        !domain || strcmp(domain, "MTLCommandBufferErrorDomain") != 0 ||
+        xpc_dictionary_get_int64(request, "error_code") != 4) {
+        ReplyResult(request, NO, @"显示恢复请求身份或错误类型无效", nil);
+        return;
+    }
+    static CFAbsoluteTime lastRecovery = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (lastRecovery && now - lastRecovery < 60.0) {
+        ReplyResult(request, NO, @"GPU 再次拒绝提交，请重新打开 macPad 并查看诊断日志", nil);
+        return;
+    }
+    lastRecovery = now;
+    HostLog(@"host-gpu-recovery accepted peer=%d error=SubmissionsIgnored", peerPID);
+    ReplyResult(request, YES, @"正在恢复 macPad 显示连接", nil);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
+                   gControlQueue, ^{
+        if (![RootExecutablePathForPID(peerPID) isEqualToString:@(kMacWSHostExecutable)])
+            return;
+        if (kill(peerPID, SIGTERM) != 0) {
+            HostLog(@"host-gpu-recovery terminate-failed peer=%d errno=%d", peerPID, errno);
+            return;
+        }
+        for (unsigned attempt = 0; attempt < 40; attempt++) {
+            if (![RootExecutablePathForPID(peerPID) isEqualToString:@(kMacWSHostExecutable)])
+                break;
+            if (attempt == 20 && kill(peerPID, SIGKILL) != 0 && errno != ESRCH) {
+                HostLog(@"host-gpu-recovery kill-failed peer=%d errno=%d", peerPID, errno);
+                return;
+            }
+            usleep(50000);
+        }
+        if ([RootExecutablePathForPID(peerPID) isEqualToString:@(kMacWSHostExecutable)]) {
+            HostLog(@"host-gpu-recovery terminate-pending peer=%d", peerPID);
+            return;
+        }
+        const char *open[] = {
+            "/var/jb/usr/bin/sudo", "-n", "-u", "mobile", "--",
+            "/var/jb/usr/bin/uiopen", "--url", "macwshost://enter-workspace", NULL
+        };
+        int result = RunCommand(open, YES);
+        HostLog(@"host-gpu-recovery reopened previous=%d result=%d", peerPID, result);
+    });
+}
+
+// Keep diagnostic waits away from the GUI queue. Do not toggle gBusy or
+// change startup, foreground ownership or repair state for a read-only test.
+static void ServeSessionCheck(xpc_object_t request) {
+    MacWSProcessGeneration owner = MacWSReadProcessGeneration(ControlRequestPeerPID(request));
+    xpc_object_t mode = xpc_dictionary_get_value(request, MACWS_CONTROL_KEY_CHECK_MODE);
+    xpc_object_t image = xpc_dictionary_get_value(request, MACWS_CONTROL_KEY_CHECK_IMAGE);
+    if (owner.uid != 501 || !CheckLaunchIdentity(owner, @(kMacWSHostExecutable), NULL) ||
+        (image && xpc_get_type(image) != XPC_TYPE_BOOL) ||
+        !mode || xpc_get_type(mode) != XPC_TYPE_STRING) {
+        ReplyResult(request, NO, @"invalid", nil);
+        return;
+    }
+    const char *choice = xpc_string_get_string_ptr(mode);
+    BOOL online = choice && strcmp(choice, "network") == 0;
+    BOOL checkImage = image && xpc_bool_get_value(image);
+    if (!choice || strlen(choice) != xpc_string_get_length(mode) ||
+            (!online && strcmp(choice, "local"))) {
+        ReplyResult(request, NO, @"invalid", nil);
+        return;
+    }
+    static _Atomic bool running;
+    static NSTimeInterval nextStart;
+    if (atomic_exchange(&running, true)) {
+        ReplyResult(request, NO, @"busy", nil);
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            __block MacWSProcessGeneration server = {0};
+            BOOL complete = NO;
+            NSString *summary = MacWSRunSessionChecks(online, checkImage, ^NSString *{
+                if (!CheckLaunchIdentity(owner, @(kMacWSHostExecutable), NULL)) return @"unavailable";
+                if (atomic_load(&gWorkspaceSleeping) || !access(kWorkspaceSleepState, F_OK))
+                    return @"sleeping";
+                if (NSProcessInfo.processInfo.thermalState != NSProcessInfoThermalStateNominal)
+                    return @"thermal";
+                os_unfair_lock_lock(&gStateLock);
+                BOOL busy = gBusy || gStartupOperationActive || gStartupRetryAvailable;
+                os_unfair_lock_unlock(&gStateLock);
+                if (busy) return @"busy";
+                if (server.pid) {
+                    return MacWSSameProcess(server, MacWSReadProcessGeneration(server.pid))
+                        ? nil : @"unavailable";
+                }
+                NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+                if (now < nextStart) return @"cooldown";
+                MacWSWorkspaceJobs jobs;
+                if (!RootFSReady() || !MacWSReadWorkspaceJobs(kLaunchctl, &jobs) ||
+                    !MacWSWorkspaceJobsLive(jobs) || !IsSocket(kInputSocket) ||
+                    !IsSocket(kVNCPointerProxySocket)) return @"unavailable";
+                server = MacWSReadProcessGeneration(jobs.server);
+                if (!server.pid) return @"unavailable";
+                nextStart = now + 30;
+                return nil;
+            }, ^int(const char *operation, NSString *argument) {
+                return RunUserWorkspaceTask(operation, argument, nil);
+            }, &complete);
+            atomic_store(&running, false);
+            ReplyResult(request, complete, summary, nil);
+        }
+    });
+}
+
 static void ServeRequest(xpc_object_t request) {
     if (xpc_get_type(request) != XPC_TYPE_DICTIONARY) return;
     const char *op = xpc_dictionary_get_string(request, MACWS_CONTROL_KEY_OP);
@@ -6572,16 +5321,19 @@ static void ServeRequest(xpc_object_t request) {
         ReplyResult(request, NO, @"缺少操作类型", nil);
         return;
     }
-    if (IsSteamSemaphoreOperation(op)) {
-        ServeSteamSemaphoreRequest(request, op);
-        return;
-    }
-    if (IsSteamMachRendezvousOperation(op)) {
-        ServeSteamMachRendezvousRequest(request, op);
+    if (MacWSHandleSteamIPC(request, op)) return;
+    if (strcmp(op, MACWS_CONTROL_OP_CHECK_SESSION) == 0) {
+        ServeSessionCheck(request);
         return;
     }
     if (strcmp(op, MACWS_CONTROL_OP_STATUS) == 0) {
         ReplyResult(request, YES, @"状态已刷新", ^(xpc_object_t reply) { AddStatus(reply); });
+        return;
+    }
+    if (strcmp(op, MACWS_CONTROL_OP_RECOVER_HOST_GPU) == 0) {
+        dispatch_async(gControlQueue, ^{
+            ServeHostGPURecoveryRequest(request);
+        });
         return;
     }
     if (strcmp(op, MACWS_CONTROL_OP_LOGS) == 0) {
@@ -6627,6 +5379,8 @@ static void ServeRequest(xpc_object_t request) {
         NSString *message = @"不支持的操作";
         BOOL ok = NO;
         pid_t launchedAppPID = 0;
+        BOOL workspacePanel = NO;
+        NSString *failedBundle = nil;
         if (strcmp(op, MACWS_CONTROL_OP_START) == 0) {
             os_unfair_lock_lock(&gStateLock);
             gStartupOperationActive = YES;
@@ -6634,7 +5388,7 @@ static void ServeRequest(xpc_object_t request) {
             gStartupBeganAt = time(NULL);
             os_unfair_lock_unlock(&gStateLock);
             BOOL experimental = xpc_dictionary_get_bool(request, MACWS_CONTROL_KEY_EXPERIMENTAL);
-            ok = StartGUI(experimental, &message);
+            ok = StartOrReuseWorkspace(experimental, &message);
             os_unfair_lock_lock(&gStateLock);
             gStartupOperationActive = NO;
             gStartupRetryAvailable = !ok;
@@ -6752,8 +5506,16 @@ static void ServeRequest(xpc_object_t request) {
             SetState(YES, @"执行安全恢复…", @"");
             ok = StopGUI(&message);
         } else if (strcmp(op, MACWS_CONTROL_OP_LAUNCH_APP) == 0) {
-            SetState(YES, @"启动 macOS 应用…", @"");
-            ok = LaunchAllowedApp(xpc_dictionary_get_string(request, MACWS_CONTROL_KEY_APP_ID), &message);
+            const char *app = xpc_dictionary_get_string(request, MACWS_CONTROL_KEY_APP_ID);
+            if (app && strcmp(app, MACWS_CONTROL_APP_CS2_ONLINE) == 0 &&
+                ![RootExecutablePathForPID(ControlRequestPeerPID(request))
+                    isEqualToString:@(kMacWSHostExecutable)]) {
+                message = @"请在 macPad 控制中心确认启动联机测试";
+            } else {
+                SetState(YES, @"启动 macOS 应用…", @"");
+                ok = LaunchAllowedApp(app, NO, &message);
+                if (!ok) failedBundle = ShortcutBundleForInspection(app);
+            }
             if (ok) {
                 os_unfair_lock_lock(&gStateLock);
                 launchedAppPID = gActiveAppPID;
@@ -6770,8 +5532,8 @@ static void ServeRequest(xpc_object_t request) {
             ok = LaunchRequestedPath(
                 xpc_dictionary_get_string(request, MACWS_CONTROL_KEY_APP_PATH),
                 xpc_dictionary_get_bool(
-                    request, MACWS_CONTROL_KEY_DOCUMENT_OPEN_PENDING),
-                &message);
+                    request, MACWS_CONTROL_KEY_DOCUMENT_OPEN_PENDING), NO,
+                &message, &workspacePanel, NULL);
             if (ok) {
                 os_unfair_lock_lock(&gStateLock);
                 launchedAppPID = gActiveAppPID;
@@ -6798,6 +5560,9 @@ static void ServeRequest(xpc_object_t request) {
         SetState(NO, ok ? @"就绪" : @"操作失败", ok ? @"" : message);
         ReplyResult(request, ok, message, ^(xpc_object_t reply) {
             AddStatus(reply);
+            if (failedBundle) SetString(reply, MACWS_CONTROL_KEY_APP_PATH, failedBundle);
+            if (workspacePanel && launchedAppPID > 1)
+                xpc_dictionary_set_bool(reply, MACWS_CONTROL_KEY_WORKSPACE_PANEL, true);
             if (launchedAppPID > 1)
                 xpc_dictionary_set_int64(reply, "launched_app_pid",
                                          launchedAppPID);
@@ -6817,31 +5582,12 @@ int main(int argc, const char *argv[]) {
         setenv("TMPDIR", "/tmp", 1);
         gControlQueue = dispatch_queue_create("com.macwsguide.hostd.control", DISPATCH_QUEUE_SERIAL);
         gLogQueue = dispatch_queue_create("com.macwsguide.hostd.log", DISPATCH_QUEUE_SERIAL);
-        gSteamSemaphoreQueue = dispatch_queue_create(
-            "com.macwsguide.hostd.steam-semaphore", DISPATCH_QUEUE_SERIAL);
-        if (!StartSteamSemaphoreDeadlineThread())
-            HostLog(@"Steam semaphore deadline thread failed to start");
-        gSteamMachRendezvousQueue = dispatch_queue_create(
-            "com.macwsguide.hostd.steam-mach-rendezvous",
-            DISPATCH_QUEUE_SERIAL);
         gMetalCompatQueue = dispatch_queue_create(
             "com.macwsguide.hostd.metal-compat", DISPATCH_QUEUE_SERIAL);
         gProviderFileQueue = dispatch_queue_create(
             "com.macwsguide.hostd.provider-file", DISPATCH_QUEUE_SERIAL);
-        gSteamSemaphoreNames = [NSMutableDictionary dictionary];
-        gSteamMachRendezvousPorts = [NSMutableDictionary dictionary];
-        gSteamSemaphoreGenerations = [NSMutableDictionary dictionary];
-        gSteamSemaphoreUnlinkReceipts = [NSMutableDictionary dictionary];
-        gApplicationSessions = [NSMutableDictionary dictionary];
-        gSteamSemaphoreNextGeneration =
-            ((uint64_t)arc4random() << 32) | arc4random();
-        if (gSteamSemaphoreNextGeneration == UINT64_MAX)
-            gSteamSemaphoreNextGeneration = 1;
-        if (!StartSteamSemaphoreWaitListener()) {
-            HostLog(@"failed to publish Steam semaphore wait listener "
-                    "errno=%d", errno);
-            return 1;
-        }
+        gApplicationSessions = [MacWSApplicationSessions new];
+        if (!MacWSStartSteamIPC(kRootFS)) return 1;
         HostLog(@"macwshostd starting pid=%d protocol=%u uid=%d", getpid(),
                 MACWS_CONTROL_VERSION, getuid());
         StartApplicationSessionSupervisor();

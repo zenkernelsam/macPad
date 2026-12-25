@@ -180,7 +180,12 @@ env	MACWS_STEAM_SHM_DIAGNOSTICS	off	Steam diagnostic	Logs bounded Steam shared-m
 env	MACWS_STEAM_THREAD_DIAGNOSTICS	off	Steam diagnostic	Logs Steam Helper pthread creation results and caller chains.
 env	MACWS_STEAM_UE4_DIAGNOSTICS	off	Stray diagnostic	Installs UUID-bound, read-only UE4 fatal/config snapshots only for an explicitly diagnosed Stray runtime process.
 env	MACWS_STRAY_AGX_COMPAT	auto	Stray game	Functional exact-process launch contract: enables validated Stray subtype-1/subtype-3 AGX ABI adapters and exact-manifest MetalFX routing without synchronous per-submit diagnostics; the Steam launcher injects it only into Stray-Mac-Shipping.
-env	MACWS_AGX_OPCODE_ZERO_COMPAT	auto	7DTD ARM game	Functional exact-process launch contract: admits opcode 0 only for the otherwise fully anchor-validated subtype-3 resource ABI family. The Steam launcher injects it only into the copied native-arm64 7 Days To Die Unity runtime; opcode 4 remains the generic contract and M1/desktop processes are unchanged.
+env	MACWS_AGX_OPCODE_ZERO_COMPAT	auto	Scoped game launch	Functional exact-process launch contract for anchor-validated subtype-3 resource records and the observed 5/1 trailerless compute topology. The standard Steam launcher enables it for the copied arm64 7 Days To Die Unity runtime. The M2 CS2Metal experiment opts in explicitly. Opcode 4 remains the default contract.
+env	MACWS_CS2_KCMD_CAPTURE_AB	auto	Provisioned M2 CS2 runtime	Selects the staged CS2 hook's validated large-command inspection and subtype-1 payload compatibility. With MACWS_AGX_OPCODE_ZERO_COMPAT, also admits the observed 9/7 and 0/0 trailerless records only in the exact CS2 process.
+env	MACWS_MVK_USE_LEGACY_ARGUMENT_ENCODERS	auto	Provisioned M2 CS2 runtime	Selects the provisioned MoltenVK legacy descriptor encoders for CS2.
+env	MACWS_MVK_SCAN_SHADER_MASK	auto	Provisioned M2 CS2 runtime	Enables the staged compute and fragment set-bit iteration adaptation.
+env	MACWS_MVK_SCAN_VERTEX_MASK	auto	Provisioned M2 CS2 runtime	Enables the bounded vertex set-bit iteration rewrite in the provisioned driver.
+env	MACWS_MVK_SCAN_VECTOR_MASK	auto	Provisioned M2 CS2 runtime	Enables the bounded two-word fragment set-bit iteration rewrite in the provisioned driver.
 env	MACWS_7DTD_RENDER_SCALE_COMPAT	auto	7DTD ARM game	Exact-process fullscreen rendering policy: caps the game's CAMetalLayer drawable at 1366x1024 while preserving aspect ratio and leaves the final native-panel scale to MacWSHost. The AppKit window stays fullscreen; Steam, Stray, WindowServer and the M1 desktop path are unchanged. Runtime A/B on iPad14,5 observed 21.35-24.35 FPS at Unity's stock 2732x2048 internal scale, 55.08-55.18 FPS at the game's own 0.40 dynamic scale (1092x819), and 60.56 FPS at 0.35 (956x716), all with normal completed frames.
 preference	MacWSM2GraphicsProfileVersion	auto	iPad14,5 7DTD ARM preflight	One-time uid-501 CFPreferences migration: when the existing game scale is absent or still 1.0, writes the game's real OptionsGfxUpscalerMode=4 and OptionsGfxDynamicScale=0.35 settings, verifies them through cfprefsd, then records version 1. A pre-existing non-default scale is preserved and marked considered; later launches never overwrite the user's choice. Exact iPad14,5 gating leaves every M1/iOS 16.3 device unchanged.
 env	MACWS_STRAY_TARGET_FPS	on	Stray or 7DTD launched by Steam	Publishes the calibrated target in the versioned render-activity record; Stray uses 54 Hz and the verified native-arm64 7DTD runtime uses 60 Hz, preventing pointer activity from switching the full game desktop to 120 Hz.
@@ -265,7 +270,7 @@ env	MACWS_RESTORE_OUTBUMP	off	A/B control	Restores historical selector output-co
 env	MACWS_RUNTIME_DIAGNOSTICS	off	diagnostic master	Enables high-overhead flight recorders.
 env	MACWS_HOST_DIAGNOSTICS	off	Host diagnostic	Explicit affirmative process-start switch for Host geometry/clipboard traces only; does not enable AGX flight recorders.
 env	MACWS_WINDOWING_DIAGNOSTICS	off	SpringBoard windowing diagnostic	Explicit affirmative process-start switch for resize traces and method inventories; functional observer/transaction witnesses remain enabled.
-env	MACWS_SUBMIT_FAST_RING	off	diagnostic	Fixed-memory AGX submit recorder.
+env	MACWS_SUBMIT_FAST_RING	off	diagnostic	Fixed-memory AGX submit and resource-lifecycle recorder for the selected process. Pair with MACWS_COMMAND_ERROR_DIAGNOSTICS=1 to capture its first matched Metal error.
 env	MACWS_SURF_FILL_IOS	off	diagnostic	IOSurface fill probe.
 env	MACWS_SUSPEND_AT_EXEC	off	diagnostic	SIGSTOP immediately after injection for LLDB attach.
 env	MACWS_SUSPEND_TARGET	off	diagnostic	Narrows MACWS_SUSPEND_AT_EXEC to one exact executable path or basename; absent means every launcher target.
@@ -427,7 +432,7 @@ state	/private/tmp/macws_location_provider_ready	transient	Maps location capabil
 state	com.macwsguide.catalyst-drawable	transient	MacWSHost/Catalyst display transport	Foreground Host-owned bootstrap Mach receive service; each typed complex message transfers one completed IOSurface send right and is rejected on envelope, geometry, stride, pixel-format, or owner mismatch.
 state	/tmp/macws-maps-host-carrier.pid	transient	Maps Catalyst lifecycle	Current Maps carrier PID; every WindowServer teardown removes it after terminating Maps so a new GUI generation cannot reuse a live process with a dead CGS connection.
 state	/tmp/macws_vnc_surfid	transient	legacy transport	IOSurface ID compatibility state.
-state	/private/tmp/macws_audio_ring	transient	VS Code audio bridge	Versioned 48-kHz stereo PCM ring produced by the macOS AudioUnit callback and consumed by the iOS-native AudioQueue output helper; recreated and permission-clamped by the helper.
+state	/private/tmp/macws_audio_ring	transient	MacPad audio bridge	Versioned 48-kHz stereo PCM ring produced by macOS AudioUnit playback or the provisioned CS2 SDL output backend and consumed by the iOS-native AudioQueue helper; permission-clamped by the helper.
 flag	/tmp/ws_headless	off	obsolete coexistence switch	Ignored and removed on upgrade; the live iPadOS backboardd process determines panel ownership.
 socket	/private/tmp/macws_app_input.%d.sock	transient	GUI client	Per-process AppInputBridge endpoint.
 socket	/private/tmp/macws_host_input.lock	transient	native host	Single broker ownership lock.
@@ -467,3 +472,15 @@ env	VADIFF_LEN	off	standalone run_dbg probe	VA-diff record length bound.
 env	VADIFF_OFF	off	standalone run_dbg probe	VA-diff record offset bound.
 env	VADIFF_VA	off	standalone run_dbg probe	VA-diff target virtual address.
 flag	/tmp/macws_ws_dispatch_witness	off	input diagnostic	Arms the AppInputBridge WS-DISPATCH witness for non-fabricated mouse events; production cleanup removes it.
+env	MACPAD_ACCOUNT15_CTK	auto	Optional macPad account jobs	Selects the CryptoTokenKit namespace for the configured job.
+env	MACPAD_ACCOUNT15_FRONTDOOR	auto	Optional macPad account jobs	Identifies the account proxy entry point version.
+env	MACPAD_ACCOUNT15_LA	auto	Optional macPad account jobs	Selects the LocalAuthentication service namespace for the job.
+env	MACPAD_ACCOUNT15_REQUIRE_SANDBOX	auto	Optional macPad account jobs	Specifies the required sandbox role for the selected account process.
+env	MACPAD_ACCOUNT15_USER_SESSION	auto	Optional macPad account jobs	Specifies the account process login session.
+env	MACPAD_PRIVATE_APPLE_ACCOUNT	auto	Optional macPad account jobs	Identifies the private account environment.
+env	MACPAD_TARGET_MACOS_VERSION	auto	Optional macPad account jobs	Identifies the macOS userspace version selected by the job.
+env	MACWS_PRIVATE_CACHE_DIR	auto	Optional macPad account jobs	Directory for the private dyld cache.
+env	MACWS_PRIVATE_CACHE_LIFECYCLE	auto	Optional macPad account jobs	Enables the per-job cache lifecycle.
+env	MACWS_SESSION_CACHE_DIR	auto	Optional macPad account jobs	User session cache directory.
+env	MACWS_SESSION_TEMP_DIR	auto	Optional macPad account jobs	User session temporary directory.
+env	MACWS_SESSION_USER_DIR	auto	Optional macPad account jobs	User session working directory.
