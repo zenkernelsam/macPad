@@ -12,3 +12,4 @@ macws-preview-*
 analysis/
 macos-15.6.1-rootfs/
 .qoder/
+.coding-tools/
